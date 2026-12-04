@@ -836,7 +836,7 @@ class FleetOtaTab(QWidget):
                 "token": token,
                 "url": url,
                 "version": fw_ver,
-            }).encode("utf-8")
+            }, separators=(",", ":")).encode("utf-8")
 
             self.pending_ota_target[dev_id] = {
                 "expected_fw": fw_ver,
@@ -1099,7 +1099,7 @@ class CsiStudioWindow(QMainWindow):
 
         self.tabs.addTab(self.live_tab, "Live CSI")
         self.tabs.addTab(self.ota_tab, "Fleet OTA")
-        self.tabs.addTab(self.usb_tab, "USB Flasher / Serial")
+        self.tabs.addTab(self.usb_tab, "USB Flasher")
         self.setCentralWidget(self.tabs)
 
     def keyPressEvent(self, event):
