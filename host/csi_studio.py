@@ -28,6 +28,7 @@ from PyQt5.QtWidgets import (
     QApplication,
     QCheckBox,
     QComboBox,
+    QGroupBox,
     QHBoxLayout,
     QHeaderView,
     QLabel,
@@ -35,6 +36,7 @@ from PyQt5.QtWidgets import (
     QMainWindow,
     QMessageBox,
     QPushButton,
+    QSizePolicy,
     QTableWidget,
     QTableWidgetItem,
     QTabWidget,
@@ -160,6 +162,31 @@ QTextEdit {
 QCheckBox {
     spacing: 6px;
     color: #cbd5e1;
+}
+QGroupBox {
+    background-color: #0f172a;
+    border: 1px solid #1e293b;
+    border-radius: 8px;
+    margin-top: 14px;
+    padding: 14px 10px 10px 10px;
+    font-weight: 700;
+    color: #64748b;
+}
+QGroupBox::title {
+    subcontrol-origin: margin;
+    subcontrol-position: top left;
+    left: 12px;
+    padding: 0 6px;
+    color: #64748b;
+    letter-spacing: 1px;
+}
+QPushButton#primary {
+    background-color: #2563eb;
+    border: 1px solid #3b82f6;
+    color: #ffffff;
+}
+QPushButton#primary:hover {
+    background-color: #1d4ed8;
 }
 QLabel {
     color: #cbd5e1;
@@ -327,48 +354,78 @@ class LiveCsiTab(QWidget):
         self.start_udp()
 
     def _build_ui(self) -> None:
-        layout = QVBoxLayout(self)
+        # Layout: [ big plots (stretch) | slim control sidebar (fixed width) ]
+        root = QHBoxLayout(self)
+        root.setContentsMargins(8, 8, 8, 8)
+        root.setSpacing(10)
 
-        # Top control bar
-        bar = QHBoxLayout()
-        self.btn_toggle = QPushButton("Stop UDP:5555")
-        self.btn_toggle.clicked.connect(self._toggle_udp)
-        bar.addWidget(self.btn_toggle)
+        plot_col = QVBoxLayout()
+        plot_col.setContentsMargins(0, 0, 0, 0)
+        root.addLayout(plot_col, stretch=1)
 
-        self.btn_calib = QPushButton("Re-Calibrate Empty Room (c)")
-        self.btn_calib.clicked.connect(self.recalibrate)
-        bar.addWidget(self.btn_calib)
+        sidebar = QWidget()
+        sidebar.setFixedWidth(270)
+        side = QVBoxLayout(sidebar)
+        side.setContentsMargins(0, 0, 0, 0)
+        side.setSpacing(10)
+        root.addWidget(sidebar)
 
-        bar.addSpacing(16)
-        bar.addWidget(QLabel("Dataset Label:"))
-        self.cmb_label = QComboBox()
-        self.cmb_label.addItems(["0_empty", "1_sitting", "1_walking", "2_people", "3_people"])
-        bar.addWidget(self.cmb_label)
-
-        self.btn_record = QPushButton("Start CSV Record")
-        self.btn_record.clicked.connect(self._toggle_record)
-        bar.addWidget(self.btn_record)
-
-        bar.addStretch(1)
-        self.lbl_stats = QLabel("0.0 Hz | RSSI: -- dBm")
-        self.lbl_stats.setFont(QFont("Consolas", 10, QFont.Bold))
-        bar.addWidget(self.lbl_stats)
-        layout.addLayout(bar)
-
-        # Status banner (compact, fixed height)
-        self.lbl_status = QLabel("WAITING FOR WIRELESS CSI PACKETS ON UDP:5555...")
+        # --- Sidebar card 1: detection status ---
+        box_status = QGroupBox("DETECTION STATUS")
+        lay_status = QVBoxLayout(box_status)
+        self.lbl_status = QLabel("WAITING FOR\nCSI PACKETS\nUDP:5555")
         self.lbl_status.setAlignment(Qt.AlignCenter)
-        self.lbl_status.setFixedHeight(42)
+        self.lbl_status.setWordWrap(True)
+        self.lbl_status.setMinimumHeight(96)
         self.lbl_status.setFont(QFont("Segoe UI", 12, QFont.Bold))
         self.lbl_status.setStyleSheet(
-            "background-color: #334155; color: #f8fafc; padding: 6px; border-radius: 6px;"
+            "background-color: #334155; color: #f8fafc; padding: 8px; border-radius: 8px;"
         )
-        layout.addWidget(self.lbl_status)
+        lay_status.addWidget(self.lbl_status)
+        side.addWidget(box_status)
 
-        # Embedded Matplotlib figure (dark theme)
-        self.fig = Figure(figsize=(10, 5.8), dpi=100, facecolor="#0f172a")
+        # --- Sidebar card 2: live link metrics ---
+        box_stats = QGroupBox("LINK METRICS")
+        lay_stats = QVBoxLayout(box_stats)
+        self.lbl_stats = QLabel("0.0 Hz\nRSSI -- dBm")
+        self.lbl_stats.setFont(QFont("Consolas", 11, QFont.Bold))
+        self.lbl_stats.setStyleSheet("color: #38bdf8;")
+        lay_stats.addWidget(self.lbl_stats)
+        side.addWidget(box_stats)
+
+        # --- Sidebar card 3: controls ---
+        box_ctrl = QGroupBox("CONTROLS")
+        lay_ctrl = QVBoxLayout(box_ctrl)
+        self.btn_toggle = QPushButton("Stop UDP:5555")
+        self.btn_toggle.clicked.connect(self._toggle_udp)
+        lay_ctrl.addWidget(self.btn_toggle)
+
+        self.btn_calib = QPushButton("Re-Calibrate (C)")
+        self.btn_calib.setObjectName("primary")
+        self.btn_calib.clicked.connect(self.recalibrate)
+        lay_ctrl.addWidget(self.btn_calib)
+        side.addWidget(box_ctrl)
+
+        # --- Sidebar card 4: dataset recorder ---
+        box_rec = QGroupBox("DATASET RECORDER")
+        lay_rec = QVBoxLayout(box_rec)
+        lay_rec.addWidget(QLabel("Label"))
+        self.cmb_label = QComboBox()
+        self.cmb_label.addItems(["0_empty", "1_sitting", "1_walking", "2_people", "3_people"])
+        lay_rec.addWidget(self.cmb_label)
+        self.btn_record = QPushButton("Start CSV Record")
+        self.btn_record.clicked.connect(self._toggle_record)
+        lay_rec.addWidget(self.btn_record)
+        side.addWidget(box_rec)
+
+        side.addStretch(1)
+        layout = plot_col
+
+        # Embedded Matplotlib figure (dark theme, fills all available space)
+        self.fig = Figure(figsize=(10, 6.5), dpi=100, facecolor="#0f172a", constrained_layout=True)
         self.canvas = FigureCanvas(self.fig)
-        gs = self.fig.add_gridspec(2, 1, height_ratios=[3, 1.35], hspace=0.26)
+        self.canvas.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        gs = self.fig.add_gridspec(2, 1, height_ratios=[2.2, 1.0])
         self.ax_map = self.fig.add_subplot(gs[0], facecolor="#090e1a")
         self.ax_det = self.fig.add_subplot(gs[1], sharex=self.ax_map, facecolor="#090e1a")
 
@@ -501,7 +558,7 @@ class LiveCsiTab(QWidget):
         now = time.monotonic()
         if now - self._fps_t0 >= 1.0:
             hz = self._pkt_count / (now - self._fps_t0)
-            self.lbl_stats.setText(f"{hz:.1f} Hz | RSSI: {self._last_rssi} dBm")
+            self.lbl_stats.setText(f"{hz:.1f} Hz\nRSSI {self._last_rssi} dBm")
             self._pkt_count = 0
             self._fps_t0 = now
             if self._rec_file is not None:
@@ -521,16 +578,16 @@ class LiveCsiTab(QWidget):
 
         if self._last_state == "CALIBRATING":
             pct = int(self.detector.calib_progress * 100)
-            self.lbl_status.setText(f"CALIBRATING EMPTY BASELINE: {pct}%")
+            self.lbl_status.setText(f"CALIBRATING\nKeep room empty\n{pct}%")
             self.lbl_status.setStyleSheet("background-color: #f59e0b; color: white; padding: 8px; border-radius: 6px;")
         elif self._last_state == "MOTION":
-            self.lbl_status.setText(f"MOTION DETECTED   (M={m_vals[-1]:.2f}x  |  S={s_vals[-1]:.2f}x)")
+            self.lbl_status.setText(f"MOTION DETECTED\nM {m_vals[-1]:.2f}x  |  S {s_vals[-1]:.2f}x")
             self.lbl_status.setStyleSheet("background-color: #dc2626; color: white; padding: 8px; border-radius: 6px;")
         elif self._last_state == "OCCUPIED (STATIC)":
-            self.lbl_status.setText(f"OCCUPIED — STATIC PRESENCE   (S={s_vals[-1]:.2f}x  |  M={m_vals[-1]:.2f}x)")
+            self.lbl_status.setText(f"OCCUPIED (STATIC)\nS {s_vals[-1]:.2f}x  |  M {m_vals[-1]:.2f}x")
             self.lbl_status.setStyleSheet("background-color: #ea580c; color: white; padding: 8px; border-radius: 6px;")
         else:
-            self.lbl_status.setText(f"EMPTY   (M={m_vals[-1]:.2f}x  |  S={s_vals[-1]:.2f}x)")
+            self.lbl_status.setText(f"EMPTY\nM {m_vals[-1]:.2f}x  |  S {s_vals[-1]:.2f}x")
             self.lbl_status.setStyleSheet("background-color: #16a34a; color: white; padding: 8px; border-radius: 6px;")
 
 
