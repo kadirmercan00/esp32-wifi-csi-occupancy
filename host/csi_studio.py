@@ -26,6 +26,7 @@ from PyQt5.QtCore import Qt, QThread, QTimer, pyqtSignal
 from PyQt5.QtGui import QColor, QFont
 from PyQt5.QtWidgets import (
     QApplication,
+    QCheckBox,
     QComboBox,
     QHBoxLayout,
     QHeaderView,
@@ -41,6 +42,7 @@ from PyQt5.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+from serial.tools import list_ports
 
 # Ensure local imports work regardless of current working directory
 HOST_DIR = Path(__file__).resolve().parent
@@ -48,7 +50,7 @@ REPO_ROOT = HOST_DIR.parent
 if str(HOST_DIR) not in sys.path:
     sys.path.insert(0, str(HOST_DIR))
 
-from csi_receiver import parse_csi_line
+from csi_receiver import open_serial_clean, parse_csi_line
 from dsp.csi_dsp import PresenceDetector
 
 CSI_UDP_PORT = 5555
@@ -679,18 +681,250 @@ class FleetOtaTab(QWidget):
         self._cmd_sock.close()
 
 
+class UsbFlashWorker(QThread):
+    """Runs arduino-cli compile (optional) and upload over USB in background."""
+
+    log_line = pyqtSignal(str)
+    finished_done = pyqtSignal(bool, str)
+
+    def __init__(self, sketch_dir: Path, port: str, skip_compile: bool, fqbn: str = DEFAULT_FQBN) -> None:
+        super().__init__()
+        self.sketch_dir = sketch_dir
+        self.port = port
+        self.skip_compile = skip_compile
+        self.fqbn = fqbn
+
+    def _run_step(self, cmd: list) -> bool:
+        self.log_line.emit(f"[CMD] {' '.join(cmd)}")
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            txt = line.rstrip()
+            if txt:
+                self.log_line.emit(txt)
+        proc.wait()
+        return proc.returncode == 0
+
+    def run(self) -> None:
+        try:
+            if not self.skip_compile:
+                ok = self._run_step(["arduino-cli", "compile", "--fqbn", self.fqbn, str(self.sketch_dir)])
+                if not ok:
+                    self.finished_done.emit(False, "Compile failed.")
+                    return
+
+            ok = self._run_step(["arduino-cli", "upload", "-p", self.port, "--fqbn", self.fqbn, str(self.sketch_dir)])
+            if ok:
+                self.finished_done.emit(True, f"Uploaded {self.sketch_dir.name} -> {self.port} successfully!")
+            else:
+                self.finished_done.emit(False, f"Upload to {self.port} failed.")
+        except Exception as exc:
+            self.finished_done.emit(False, str(exc))
+
+
+class UsbFlasherTab(QWidget):
+    """Tab 3: USB Firmware Flasher (arduino-cli) + Built-in Serial Monitor."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._ser = None
+        self._flash_worker: Optional[UsbFlashWorker] = None
+
+        self._build_ui()
+        self.refresh_ports()
+
+        self._ser_timer = QTimer(self)
+        self._ser_timer.timeout.connect(self._poll_serial)
+
+    def _build_ui(self) -> None:
+        layout = QVBoxLayout(self)
+
+        # Row 1: Flasher controls
+        row1 = QHBoxLayout()
+        row1.addWidget(QLabel("COM Port:"))
+        self.cmb_port = QComboBox()
+        self.cmb_port.setMinimumWidth(260)
+        row1.addWidget(self.cmb_port)
+
+        self.btn_refresh = QPushButton("Refresh Ports")
+        self.btn_refresh.clicked.connect(self.refresh_ports)
+        row1.addWidget(self.btn_refresh)
+
+        row1.addSpacing(12)
+        row1.addWidget(QLabel("Firmware:"))
+        self.cmb_fw = QComboBox()
+        self.cmb_fw.addItems(["tx_node", "rx_node"])
+        row1.addWidget(self.cmb_fw)
+
+        self.chk_skip = QCheckBox("Skip Compile")
+        row1.addWidget(self.chk_skip)
+
+        self.btn_flash = QPushButton("Flash ESP32 via USB")
+        self.btn_flash.setStyleSheet(
+            "background-color: #16a34a; color: white; font-weight: bold; padding: 6px 14px;"
+        )
+        self.btn_flash.clicked.connect(self._start_flash)
+        row1.addWidget(self.btn_flash)
+        row1.addStretch(1)
+        layout.addLayout(row1)
+
+        # Row 2: Serial monitor controls
+        row2 = QHBoxLayout()
+        row2.addWidget(QLabel("Baud:"))
+        self.cmb_baud = QComboBox()
+        self.cmb_baud.addItems(["921600", "115200"])
+        row2.addWidget(self.cmb_baud)
+
+        self.btn_serial = QPushButton("Connect Serial Monitor")
+        self.btn_serial.clicked.connect(self._toggle_serial)
+        row2.addWidget(self.btn_serial)
+
+        self.btn_reset = QPushButton("Reset ESP32")
+        self.btn_reset.clicked.connect(self._reset_board)
+        row2.addWidget(self.btn_reset)
+
+        self.btn_clear = QPushButton("Clear Output")
+        self.btn_clear.clicked.connect(lambda: self.console.clear())
+        row2.addWidget(self.btn_clear)
+        row2.addStretch(1)
+        layout.addLayout(row2)
+
+        # Console output
+        self.console = QTextEdit()
+        self.console.setReadOnly(True)
+        self.console.setFont(QFont("Consolas", 9))
+        self.console.setStyleSheet("background-color: #0f172a; color: #e2e8f0;")
+        layout.addWidget(self.console)
+
+    def refresh_ports(self) -> None:
+        self.cmb_port.clear()
+        ports = list(list_ports.comports())
+        for p in sorted(ports, key=lambda x: x.device):
+            if "bluetooth" in (p.description or "").lower():
+                continue
+            self.cmb_port.addItem(f"{p.device} — {p.description}", p.device)
+        if self.cmb_port.count() == 0:
+            self.cmb_port.addItem("(No USB-UART COM port detected)", None)
+
+    def _selected_port(self) -> Optional[str]:
+        return self.cmb_port.currentData()
+
+    def _append_log(self, text: str) -> None:
+        self.console.append(text)
+
+    def _start_flash(self) -> None:
+        if self._flash_worker is not None and self._flash_worker.isRunning():
+            return
+        port = self._selected_port()
+        if not port:
+            QMessageBox.warning(self, "No COM Port", "Plug in an ESP32 and click 'Refresh Ports'.")
+            return
+
+        # Automatically release serial monitor before flashing
+        self.disconnect_serial()
+
+        sketch_dir = TX_SKETCH_DIR if self.cmb_fw.currentText() == "tx_node" else RX_SKETCH_DIR
+        self.btn_flash.setEnabled(False)
+        self._append_log(f"=== Flashing {sketch_dir.name} -> {port} ===")
+
+        self._flash_worker = UsbFlashWorker(sketch_dir, port, self.chk_skip.isChecked())
+        self._flash_worker.log_line.connect(self._append_log)
+        self._flash_worker.finished_done.connect(self._on_flash_done)
+        self._flash_worker.start()
+
+    def _on_flash_done(self, ok: bool, msg: str) -> None:
+        self.btn_flash.setEnabled(True)
+        prefix = "[OK]" if ok else "[ERR]"
+        self._append_log(f"{prefix} {msg}")
+        if ok:
+            self._append_log("[INFO] Tip: Click 'Connect Serial Monitor' to view boot logs & IP/MAC.")
+
+    def _toggle_serial(self) -> None:
+        if self._ser is not None:
+            self.disconnect_serial()
+        else:
+            self._connect_serial()
+
+    def _connect_serial(self) -> None:
+        port = self._selected_port()
+        if not port:
+            QMessageBox.warning(self, "No COM Port", "Select a valid USB COM port first.")
+            return
+        baud = int(self.cmb_baud.currentText())
+        try:
+            self._ser = open_serial_clean(port, baud, timeout=0.02)
+            self._ser_timer.start(40)
+            self.btn_serial.setText(f"Disconnect ({port})")
+            self.btn_serial.setStyleSheet("background-color: #dc2626; color: white; font-weight: bold;")
+            self._append_log(f"[SERIAL] Connected to {port} @ {baud} baud")
+        except Exception as exc:
+            QMessageBox.critical(self, "Serial Error", f"Could not open {port}: {exc}")
+
+    def disconnect_serial(self) -> None:
+        self._ser_timer.stop()
+        if self._ser is not None:
+            try:
+                self._ser.cancel_read()
+            except Exception:
+                pass
+            try:
+                self._ser.close()
+            except Exception:
+                pass
+            self._ser = None
+            self._append_log("[SERIAL] Disconnected.")
+        self.btn_serial.setText("Connect Serial Monitor")
+        self.btn_serial.setStyleSheet("")
+
+    def _reset_board(self) -> None:
+        if self._ser is None or not self._ser.is_open:
+            self._append_log("[WARN] Connect Serial Monitor first to reset via RTS.")
+            return
+        try:
+            self._ser.rts = True
+            time.sleep(0.08)
+            self._ser.rts = False
+            self._append_log("[SERIAL] Sent hardware reset pulse (RTS).")
+        except Exception as exc:
+            self._append_log(f"[ERR] Reset failed: {exc}")
+
+    def _poll_serial(self) -> None:
+        if self._ser is None or not self._ser.is_open:
+            return
+        for _ in range(30):
+            try:
+                if self._ser.in_waiting == 0:
+                    break
+                line = self._ser.readline().decode("utf-8", errors="replace").strip()
+                if line:
+                    self.console.append(line)
+            except Exception as exc:
+                self._append_log(f"[ERR] Serial read error: {exc}")
+                self.disconnect_serial()
+                break
+
+
 class CsiStudioWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
-        self.setWindowTitle("ESP32 Wi-Fi CSI Studio — Live Presence & Fleet OTA")
-        self.resize(1200, 780)
+        self.setWindowTitle("ESP32 Wi-Fi CSI Studio — Live Presence, Fleet OTA & USB Flasher")
+        self.resize(1220, 790)
 
         self.tabs = QTabWidget()
         self.live_tab = LiveCsiTab()
         self.ota_tab = FleetOtaTab()
+        self.usb_tab = UsbFlasherTab()
 
         self.tabs.addTab(self.live_tab, "Live CSI & Presence")
         self.tabs.addTab(self.ota_tab, "Fleet & OTA Manager")
+        self.tabs.addTab(self.usb_tab, "USB Flasher & Serial")
         self.setCentralWidget(self.tabs)
 
     def keyPressEvent(self, event):
@@ -701,6 +935,7 @@ class CsiStudioWindow(QMainWindow):
     def closeEvent(self, event):
         self.live_tab.stop_udp()
         self.ota_tab.shutdown()
+        self.usb_tab.disconnect_serial()
         super().closeEvent(event)
 
 
