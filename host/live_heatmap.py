@@ -85,7 +85,7 @@ def run_heatmap(
     tx_mac: Optional[str],
 ) -> None:
     n_subcarriers = 52
-    detector = PresenceDetector(window_size=25, calib_frames=120, motion_mult=3.2, static_mult=4.0)
+    detector = PresenceDetector(window_size=25, calib_frames=120, motion_mult=3.2, static_mult=6.5)
 
     buffer = deque(
         [np.zeros(n_subcarriers, dtype=np.float32) for _ in range(window_frames)],

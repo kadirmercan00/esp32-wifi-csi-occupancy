@@ -52,12 +52,14 @@ class PresenceDetector:
         window_size: int = 25,
         calib_frames: int = 120,
         motion_mult: float = 3.2,
-        static_mult: float = 4.0,
+        static_mult: float = 6.5,
+        drift_alpha: float = 0.003,
     ) -> None:
         self.window_size = window_size
         self.calib_frames = calib_frames
         self.motion_mult = motion_mult
         self.static_mult = static_mult
+        self.drift_alpha = drift_alpha
 
         self._raw_win: Deque[np.ndarray] = deque(maxlen=7)
         self._clean_win: Deque[np.ndarray] = deque(maxlen=window_size)
@@ -130,6 +132,10 @@ class PresenceDetector:
 
         motion_ratio = motion_score / self.motion_threshold
         static_ratio = static_dist / self.static_threshold
+
+        # Slow adaptive baseline tracking when room is still and only minor RF/door drift exists
+        if motion_ratio < 0.85 and static_ratio < 1.35:
+            self.baseline_vec = (1.0 - self.drift_alpha) * self.baseline_vec + self.drift_alpha * recent_mean
 
         if motion_ratio >= 1.0:
             state = "MOTION"
