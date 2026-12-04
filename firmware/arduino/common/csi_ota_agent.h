@@ -2,12 +2,7 @@
 
 /**
  * @file csi_ota_agent.h
- * @brief Local-LAN Fleet Heartbeat + HTTP Pull OTA Agent with Live UDP Feedback.
- *
- * - Auto-generates unique device ID from ESP32 STA MAC (e.g. CSI-TX-B8C4 / CSI-RX-9D18)
- * - Broadcasts JSON heartbeat every 5s to HOST_UDP_IP:5556
- * - Listens on UDP port 5557 for authenticated OTA commands
- * - Sends live JSON feedback (ota_start / ota_error with reason / ota_success)
+ * @brief Local-LAN Fleet Heartbeat + HTTP Pull OTA Agent with Live UDP & Serial Feedback.
  */
 
 #include <Arduino.h>
@@ -55,6 +50,8 @@ public:
         _cmd_udp.begin(FLEET_CMD_PORT);
         _last_hb_ms = 0;
         _started = true;
+        Serial.printf("[OTA] Agent ready | ID=%s | FW=v%s | CmdUDP=%d | Feedback=%s:%d\n",
+                      _device_id, _fw_version, FLEET_CMD_PORT, HOST_UDP_IP, FLEET_FEEDBACK_PORT);
         sendHeartbeat();
     }
 
@@ -77,6 +74,7 @@ public:
             int n = _cmd_udp.read(buf, sizeof(buf) - 1);
             if (n > 0) {
                 buf[n] = '\0';
+                Serial.printf("[OTA] UDP cmd received (%d bytes): %s\n", n, buf);
                 handleCommand(String(buf));
             }
         }
@@ -122,6 +120,9 @@ private:
         safe_reason.replace("\n", " ");
         safe_reason.replace("\r", "");
 
+        Serial.printf("[OTA] EVENT=%s | target_ver=v%s | code=%d | %s\n",
+                      event, version, code, safe_reason.c_str());
+
         String json = "{\"type\":\"ota_feedback\",\"id\":\"";
         json += _device_id;
         json += "\",\"role\":\"";
@@ -163,6 +164,7 @@ private:
 
         String target = extractField(json, "target");
         if (!matchesTarget(target)) {
+            Serial.printf("[OTA] Ignored cmd for target=%s (this=%s)\n", target.c_str(), _device_id);
             return;
         }
 
@@ -192,7 +194,7 @@ private:
 
         if (ret == HTTP_UPDATE_OK) {
             sendEvent("ota_success", version.c_str(), 200, "Flash verified, rebooting");
-            delay(250);
+            delay(300);
             ESP.restart();
         } else if (ret == HTTP_UPDATE_NO_UPDATES) {
             sendEvent("ota_error", version.c_str(), 304, "No update available");

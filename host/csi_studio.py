@@ -78,7 +78,8 @@ QTabWidget::pane {
 QTabBar::tab {
     background-color: #111827;
     color: #94a3b8;
-    padding: 9px 18px;
+    min-width: 150px;
+    padding: 10px 22px;
     margin-right: 4px;
     border-top-left-radius: 6px;
     border-top-right-radius: 6px;
@@ -197,17 +198,22 @@ def read_default_ota_token() -> str:
     return "csi-ota-2026"
 
 
-class QuietHttpHandler(http.server.SimpleHTTPRequestHandler):
+class LoggingHttpHandler(http.server.SimpleHTTPRequestHandler):
+    log_callback = None
+
     def log_message(self, format, *args):
-        pass
+        if self.log_callback is not None:
+            msg = format % args
+            self.log_callback(f"[HTTP] {self.client_address[0]} -> {msg}")
 
 
 class LocalOtaHttpServer:
     """Background HTTP server serving compiled .bin files from OTA_BUILD_DIR."""
 
-    def __init__(self, directory: Path, port: int = OTA_HTTP_PORT) -> None:
+    def __init__(self, directory: Path, port: int = OTA_HTTP_PORT, log_callback=None) -> None:
         self.directory = directory
         self.port = port
+        self.log_callback = log_callback
         self._httpd: Optional[socketserver.TCPServer] = None
         self._thread: Optional[threading.Thread] = None
 
@@ -215,7 +221,12 @@ class LocalOtaHttpServer:
         if self._httpd is not None:
             return
         self.directory.mkdir(parents=True, exist_ok=True)
-        handler = functools.partial(QuietHttpHandler, directory=str(self.directory))
+        cb = self.log_callback
+
+        class BoundHandler(LoggingHttpHandler):
+            log_callback = staticmethod(cb) if cb else None
+
+        handler = functools.partial(BoundHandler, directory=str(self.directory))
         socketserver.TCPServer.allow_reuse_address = True
         self._httpd = socketserver.TCPServer(("0.0.0.0", self.port), handler)
         self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
@@ -344,12 +355,13 @@ class LiveCsiTab(QWidget):
         bar.addWidget(self.lbl_stats)
         layout.addLayout(bar)
 
-        # Status banner
+        # Status banner (compact, fixed height)
         self.lbl_status = QLabel("WAITING FOR WIRELESS CSI PACKETS ON UDP:5555...")
         self.lbl_status.setAlignment(Qt.AlignCenter)
-        self.lbl_status.setFont(QFont("Segoe UI", 13, QFont.Bold))
+        self.lbl_status.setFixedHeight(42)
+        self.lbl_status.setFont(QFont("Segoe UI", 12, QFont.Bold))
         self.lbl_status.setStyleSheet(
-            "background-color: #64748b; color: white; padding: 8px; border-radius: 6px;"
+            "background-color: #334155; color: #f8fafc; padding: 6px; border-radius: 6px;"
         )
         layout.addWidget(self.lbl_status)
 
@@ -525,12 +537,18 @@ class LiveCsiTab(QWidget):
 class FleetOtaTab(QWidget):
     """Tab 2: Auto-discovered ESP32 Fleet Table + Local HTTP Pull OTA + Live Feedback."""
 
+    http_log_signal = pyqtSignal(str)
+
     def __init__(self) -> None:
         super().__init__()
         self.devices: Dict[str, dict] = {}
-        self.pending_ota_target: Dict[str, str] = {}  # dev_id -> expected fw_version
+        # dev_id -> {"expected_fw": str, "prev_uptime": int, "saw_success": bool}
+        self.pending_ota_target: Dict[str, dict] = {}
         self.local_ip = get_local_ip()
-        self.http_server = LocalOtaHttpServer(OTA_BUILD_DIR, OTA_HTTP_PORT)
+        self.http_log_signal.connect(lambda m: self._log("OTA", m))
+        self.http_server = LocalOtaHttpServer(
+            OTA_BUILD_DIR, OTA_HTTP_PORT, log_callback=self.http_log_signal.emit
+        )
         self.http_server.start()
         self._worker: Optional[CompileWorker] = None
 
@@ -566,18 +584,30 @@ class FleetOtaTab(QWidget):
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
         self.table.setSelectionBehavior(QTableWidget.SelectRows)
         self.table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.table.itemSelectionChanged.connect(self._update_ota_summary)
         layout.addWidget(self.table, stretch=2)
+
+        # Clear OTA summary bar (shows exact target + current -> new version)
+        self.lbl_ota_summary = QLabel("Select a device row above to see exact OTA target & version.")
+        self.lbl_ota_summary.setFont(QFont("Consolas", 10, QFont.Bold))
+        self.lbl_ota_summary.setStyleSheet(
+            "background-color: #111827; color: #38bdf8; padding: 7px 10px; "
+            "border: 1px solid #1e293b; border-radius: 5px;"
+        )
+        layout.addWidget(self.lbl_ota_summary)
 
         # OTA controls
         ctrl = QHBoxLayout()
         ctrl.addWidget(QLabel("Target:"))
         self.cmb_target = QComboBox()
         self.cmb_target.addItems(["Selected Device", "ALL_RX", "ALL_TX"])
+        self.cmb_target.currentIndexChanged.connect(self._update_ota_summary)
         ctrl.addWidget(self.cmb_target)
 
         ctrl.addWidget(QLabel("Firmware:"))
         self.cmb_fw = QComboBox()
         self.cmb_fw.addItems(["rx_node", "tx_node"])
+        self.cmb_fw.currentIndexChanged.connect(self._update_ota_summary)
         ctrl.addWidget(self.cmb_fw)
 
         ctrl.addWidget(QLabel("OTA Token:"))
@@ -586,7 +616,7 @@ class FleetOtaTab(QWidget):
         self.ed_token.setFixedWidth(140)
         ctrl.addWidget(self.ed_token)
 
-        self.btn_ota = QPushButton("Compile & Push OTA")
+        self.btn_ota = QPushButton("Compile + Push OTA")
         self.btn_ota.setStyleSheet(
             "background-color: #2563eb; color: white; font-weight: bold; padding: 6px 14px;"
         )
@@ -637,15 +667,17 @@ class FleetOtaTab(QWidget):
 
             if msg_type == "heartbeat":
                 fw = msg.get("fw", "?")
+                uptime = int(msg.get("uptime_s", 0))
                 status = "ONLINE"
                 if dev_id in self.pending_ota_target:
-                    expected = self.pending_ota_target[dev_id]
-                    if fw == expected:
+                    pend = self.pending_ota_target[dev_id]
+                    rebooted = pend["saw_success"] or (uptime < pend["prev_uptime"])
+                    if rebooted and fw == pend["expected_fw"]:
                         status = f"VERIFIED v{fw}"
-                        self._log("OK", f"{dev_id} rebooted and VERIFIED on v{fw}!")
+                        self._log("OK", f"{dev_id} rebooted (uptime={uptime}s) and VERIFIED on v{fw}!")
                         del self.pending_ota_target[dev_id]
                     else:
-                        status = f"ONLINE (fw v{fw})"
+                        status = f"WAITING OTA (v{fw})"
 
                 self.devices[dev_id] = {
                     "id": dev_id,
@@ -654,6 +686,7 @@ class FleetOtaTab(QWidget):
                     "ip": msg.get("ip", addr[0]),
                     "fw": fw,
                     "rssi": msg.get("rssi", 0),
+                    "uptime_s": uptime,
                     "status": status,
                     "last_seen": now,
                 }
@@ -672,6 +705,8 @@ class FleetOtaTab(QWidget):
                         self._log("OTA", f"{dev_id}: OTA started -> v{ver} ({reason})")
                     elif ev == "ota_success":
                         self.devices[dev_id]["status"] = f"REBOOTING -> v{ver}"
+                        if dev_id in self.pending_ota_target:
+                            self.pending_ota_target[dev_id]["saw_success"] = True
                         self._log("OK", f"{dev_id}: Flash OK ({reason}) — waiting for reboot heartbeat...")
                     elif ev == "ota_error":
                         self.devices[dev_id]["status"] = f"ERROR ({code})"
@@ -728,6 +763,28 @@ class FleetOtaTab(QWidget):
         item = self.table.item(rows[0].row(), 0)
         return item.text() if item else None
 
+    def _update_ota_summary(self) -> None:
+        fw_choice = self.cmb_fw.currentText()
+        sketch_dir = RX_SKETCH_DIR if fw_choice == "rx_node" else TX_SKETCH_DIR
+        new_ver = read_fw_version(sketch_dir)
+        mode = self.cmb_target.currentText()
+
+        if mode == "Selected Device":
+            sel = self._get_selected_device_id()
+            if sel and sel in self.devices:
+                d = self.devices[sel]
+                self.lbl_ota_summary.setText(
+                    f"OTA Plan:  {sel} ({d['ip']}, current v{d['fw']})   -->   {fw_choice} (v{new_ver})"
+                )
+                return
+            self.lbl_ota_summary.setText(
+                f"OTA Plan:  Select a device row above   -->   {fw_choice} (v{new_ver})"
+            )
+        else:
+            self.lbl_ota_summary.setText(
+                f"OTA Plan:  {mode}   -->   {fw_choice} (v{new_ver})"
+            )
+
     def _start_ota_pipeline(self) -> None:
         if self._worker is not None and self._worker.isRunning():
             return
@@ -781,9 +838,16 @@ class FleetOtaTab(QWidget):
                 "version": fw_ver,
             }).encode("utf-8")
 
-            self.pending_ota_target[dev_id] = fw_ver
+            self.pending_ota_target[dev_id] = {
+                "expected_fw": fw_ver,
+                "prev_uptime": dev.get("uptime_s", 0),
+                "saw_success": False,
+            }
             self._cmd_sock.sendto(payload, (dev["ip"], FLEET_CMD_PORT))
-            self._log("OTA", f"Sent OTA command -> {dev_id} ({dev['ip']}:{FLEET_CMD_PORT}) for v{fw_ver}")
+            self._log(
+                "OTA",
+                f"Sent OTA -> {dev_id} ({dev['ip']}:{FLEET_CMD_PORT}) | {role}_node v{dev['fw']} -> v{fw_ver}",
+            )
 
     def shutdown(self) -> None:
         self._poll_timer.stop()
@@ -1033,9 +1097,9 @@ class CsiStudioWindow(QMainWindow):
         self.ota_tab = FleetOtaTab()
         self.usb_tab = UsbFlasherTab()
 
-        self.tabs.addTab(self.live_tab, "Live CSI & Presence")
-        self.tabs.addTab(self.ota_tab, "Fleet & OTA Manager")
-        self.tabs.addTab(self.usb_tab, "USB Flasher & Serial")
+        self.tabs.addTab(self.live_tab, "Live CSI")
+        self.tabs.addTab(self.ota_tab, "Fleet OTA")
+        self.tabs.addTab(self.usb_tab, "USB Flasher / Serial")
         self.setCentralWidget(self.tabs)
 
     def keyPressEvent(self, event):

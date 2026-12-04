@@ -22,7 +22,7 @@
 
 #include "csi_ota_agent.h"
 
-#define FW_VERSION          "1.1.0"
+#define FW_VERSION          "1.2.0"
 #define DEFAULT_CSI_CHANNEL 11
 #define CSI_MAX_BYTES       384
 #define CSI_QUEUE_LEN       24
@@ -39,14 +39,13 @@ typedef struct {
 static QueueHandle_t s_csi_queue = nullptr;
 static volatile uint32_t s_dropped_frames = 0;
 static CsiOtaAgent g_ota;
+static uint8_t g_own_mac[6] = {0};
+static uint8_t g_ap_bssid[6] = {0};
+static bool g_has_ap_bssid = false;
 
 #if USE_UDP_STREAM
 static WiFiUDP g_udp;
 static bool g_udp_ready = false;
-#endif
-
-#if FILTER_TX_MAC_ENABLED
-static const uint8_t TARGET_TX_MAC[6] = FILTER_TX_MAC_BYTES;
 #endif
 
 static void IRAM_ATTR wifi_csi_rx_cb(void *ctx, wifi_csi_info_t *info) {
@@ -55,11 +54,14 @@ static void IRAM_ATTR wifi_csi_rx_cb(void *ctx, wifi_csi_info_t *info) {
         return;
     }
 
-#if FILTER_TX_MAC_ENABLED
-    if (memcmp(info->mac, TARGET_TX_MAC, 6) != 0) {
+    /* Auto-ignore own MAC and home router BSSID (prevents UDP feedback loop
+     * while accepting ANY TX ESP32 without hardcoding its MAC!) */
+    if (memcmp(info->mac, g_own_mac, 6) == 0) {
         return;
     }
-#endif
+    if (g_has_ap_bssid && memcmp(info->mac, g_ap_bssid, 6) == 0) {
+        return;
+    }
 
     csi_frame_t frame;
     frame.timestamp_us = esp_timer_get_time();
@@ -106,6 +108,7 @@ void setup() {
     }
 
     WiFi.mode(WIFI_STA);
+    esp_wifi_get_mac(WIFI_IF_STA, g_own_mac);
 
 #if USE_UDP_STREAM
     Serial.printf("CSI_RX_INFO,connecting_wifi=%s\n", WIFI_SSID);
@@ -116,6 +119,11 @@ void setup() {
     }
     if (WiFi.status() == WL_CONNECTED) {
         g_udp_ready = true;
+        uint8_t *bssid = WiFi.BSSID();
+        if (bssid) {
+            memcpy(g_ap_bssid, bssid, 6);
+            g_has_ap_bssid = true;
+        }
         g_ota.begin("rx", FW_VERSION, pause_csi_for_ota, resume_csi_after_ota);
         Serial.printf("CSI_RX_UDP_READY,ID=%s,FW=%s,IP=%s,CH=%d,TARGET=%s:%d\n",
                       g_ota.deviceId(), FW_VERSION,
