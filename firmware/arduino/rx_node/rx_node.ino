@@ -1,18 +1,28 @@
 /**
  * @file rx_node.ino
- * @brief Non-Blocking Wi-Fi CSI Receiver (Arduino-ESP32 / FreeRTOS)
+ * @brief Non-Blocking Wi-Fi CSI Receiver (USB Serial + Wireless UDP Streaming)
  *
- * Captures raw 802.11 CSI in the Wi-Fi driver callback, pushes records into a
- * FreeRTOS queue, and streams CSI_DATA frames over 921600 baud UART.
+ * Captures raw 802.11n OFDM CSI in the Wi-Fi driver callback, pushes records
+ * into a FreeRTOS queue, and streams CSI_DATA lines either wirelessly via UDP
+ * (when `secrets.h` is present) or over 921600 baud USB Serial.
  */
 
 #include <Arduino.h>
 #include <WiFi.h>
+#include <WiFiUdp.h>
 #include <esp_wifi.h>
 
-#define CSI_WIFI_CHANNEL 11
-#define CSI_MAX_BYTES    384
-#define CSI_QUEUE_LEN    32
+#if __has_include("secrets.h")
+#include "secrets.h"
+#define USE_UDP_STREAM 1
+#else
+#define USE_UDP_STREAM 0
+#define FILTER_TX_MAC_ENABLED 0
+#endif
+
+#define DEFAULT_CSI_CHANNEL 11
+#define CSI_MAX_BYTES       384
+#define CSI_QUEUE_LEN       24
 
 typedef struct {
     int64_t  timestamp_us;
@@ -26,11 +36,26 @@ typedef struct {
 static QueueHandle_t s_csi_queue = nullptr;
 static volatile uint32_t s_dropped_frames = 0;
 
+#if USE_UDP_STREAM
+static WiFiUDP g_udp;
+static bool g_udp_ready = false;
+#endif
+
+#if FILTER_TX_MAC_ENABLED
+static const uint8_t TARGET_TX_MAC[6] = FILTER_TX_MAC_BYTES;
+#endif
+
 static void IRAM_ATTR wifi_csi_rx_cb(void *ctx, wifi_csi_info_t *info) {
     (void)ctx;
     if (!info || !info->buf || info->len <= 0 || !s_csi_queue) {
         return;
     }
+
+#if FILTER_TX_MAC_ENABLED
+    if (memcmp(info->mac, TARGET_TX_MAC, 6) != 0) {
+        return;
+    }
+#endif
 
     csi_frame_t frame;
     frame.timestamp_us = esp_timer_get_time();
@@ -67,7 +92,30 @@ void setup() {
     }
 
     WiFi.mode(WIFI_STA);
+
+#if USE_UDP_STREAM
+    Serial.printf("CSI_RX_INFO,connecting_wifi=%s\n", WIFI_SSID);
+    WiFi.begin(WIFI_SSID, WIFI_PASS);
+    unsigned long start = millis();
+    while (WiFi.status() != WL_CONNECTED && (millis() - start) < 15000) {
+        delay(250);
+    }
+    if (WiFi.status() == WL_CONNECTED) {
+        g_udp_ready = true;
+        Serial.printf("CSI_RX_UDP_READY,IP=%s,CH=%d,TARGET=%s:%d\n",
+                      WiFi.localIP().toString().c_str(),
+                      WiFi.channel(),
+                      HOST_UDP_IP,
+                      HOST_UDP_PORT);
+    } else {
+        Serial.println("CSI_RX_WARN,wifi_failed_falling_back_to_serial");
+        WiFi.disconnect();
+        esp_wifi_set_channel(DEFAULT_CSI_CHANNEL, WIFI_SECOND_CHAN_NONE);
+    }
+#else
     WiFi.disconnect();
+    esp_wifi_set_channel(DEFAULT_CSI_CHANNEL, WIFI_SECOND_CHAN_NONE);
+#endif
 
     wifi_promiscuous_filter_t filt = {
         .filter_mask = WIFI_PROMIS_FILTER_MASK_MGMT | WIFI_PROMIS_FILTER_MASK_DATA
@@ -75,7 +123,6 @@ void setup() {
     esp_wifi_set_promiscuous_filter(&filt);
     esp_wifi_set_promiscuous_rx_cb(promiscuous_rx_cb);
     esp_wifi_set_promiscuous(true);
-    esp_wifi_set_channel(CSI_WIFI_CHANNEL, WIFI_SECOND_CHAN_NONE);
     esp_wifi_set_ps(WIFI_PS_NONE);
 
     wifi_csi_config_t csi_cfg = {};
@@ -91,27 +138,41 @@ void setup() {
     ESP_ERROR_CHECK(esp_wifi_set_csi_rx_cb(wifi_csi_rx_cb, nullptr));
     ESP_ERROR_CHECK(esp_wifi_set_csi(true));
 
-    Serial.printf("CSI_RX_READY,CH=%d\n", CSI_WIFI_CHANNEL);
+    Serial.printf("CSI_RX_READY,CH=%d,UDP=%d\n", WiFi.channel(), USE_UDP_STREAM);
 }
 
 void loop() {
     static uint32_t seq = 0;
+    static char line_buf[1400];
     csi_frame_t frame;
 
     if (xQueueReceive(s_csi_queue, &frame, pdMS_TO_TICKS(100)) == pdTRUE) {
         seq++;
-        Serial.printf("CSI_DATA,%lu,%lld,%02X:%02X:%02X:%02X:%02X:%02X,%d,%u,%u,\"[",
-                      static_cast<unsigned long>(seq),
-                      static_cast<long long>(frame.timestamp_us),
-                      frame.mac[0], frame.mac[1], frame.mac[2],
-                      frame.mac[3], frame.mac[4], frame.mac[5],
-                      frame.rssi,
-                      frame.channel,
-                      frame.len);
+        int pos = snprintf(
+            line_buf, sizeof(line_buf),
+            "CSI_DATA,%lu,%lld,%02X:%02X:%02X:%02X:%02X:%02X,%d,%u,%u,\"[",
+            static_cast<unsigned long>(seq),
+            static_cast<long long>(frame.timestamp_us),
+            frame.mac[0], frame.mac[1], frame.mac[2],
+            frame.mac[3], frame.mac[4], frame.mac[5],
+            frame.rssi,
+            frame.channel,
+            frame.len);
 
-        for (uint16_t i = 0; i < frame.len; i++) {
-            Serial.printf("%d%s", frame.buf[i], (i + 1 < frame.len) ? "," : "");
+        for (uint16_t i = 0; i < frame.len && pos < static_cast<int>(sizeof(line_buf) - 10); i++) {
+            pos += snprintf(line_buf + pos, sizeof(line_buf) - pos,
+                            "%d%s", frame.buf[i], (i + 1 < frame.len) ? "," : "");
         }
-        Serial.println("]\"");
+        pos += snprintf(line_buf + pos, sizeof(line_buf) - pos, "]\"\n");
+
+#if USE_UDP_STREAM
+        if (g_udp_ready && WiFi.status() == WL_CONNECTED) {
+            g_udp.beginPacket(HOST_UDP_IP, HOST_UDP_PORT);
+            g_udp.write(reinterpret_cast<const uint8_t *>(line_buf), pos);
+            g_udp.endPacket();
+            return;
+        }
+#endif
+        Serial.write(reinterpret_cast<const uint8_t *>(line_buf), pos);
     }
 }

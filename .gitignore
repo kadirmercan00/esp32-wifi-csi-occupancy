@@ -18,6 +18,9 @@ venv/
 datasets/raw/*.csv
 datasets/raw/*.bin
 
+# Local Wi-Fi credentials (NEVER commit!)
+**/secrets.h
+
 # IDE / OS
 .vscode/
 .DS_Store
