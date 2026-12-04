@@ -1,0 +1,209 @@
+#pragma once
+
+/**
+ * @file csi_ota_agent.h
+ * @brief Local-LAN Fleet Heartbeat + HTTP Pull OTA Agent with Live UDP Feedback.
+ *
+ * - Auto-generates unique device ID from ESP32 STA MAC (e.g. CSI-TX-B8C4 / CSI-RX-9D18)
+ * - Broadcasts JSON heartbeat every 5s to HOST_UDP_IP:5556
+ * - Listens on UDP port 5557 for authenticated OTA commands
+ * - Sends live JSON feedback (ota_start / ota_error with reason / ota_success)
+ */
+
+#include <Arduino.h>
+#include <WiFi.h>
+#include <WiFiUdp.h>
+#include <HTTPUpdate.h>
+#include <WiFiClient.h>
+#include <esp_wifi.h>
+
+#ifndef HOST_UDP_IP
+#define HOST_UDP_IP "192.168.1.132"
+#endif
+
+#ifndef FLEET_FEEDBACK_PORT
+#define FLEET_FEEDBACK_PORT 5556
+#endif
+
+#ifndef FLEET_CMD_PORT
+#define FLEET_CMD_PORT 5557
+#endif
+
+#ifndef OTA_TOKEN
+#define OTA_TOKEN "csi-ota-2026"
+#endif
+
+typedef void (*ota_hook_fn_t)(void);
+
+class CsiOtaAgent {
+public:
+    void begin(const char *role, const char *fw_version,
+               ota_hook_fn_t on_pause = nullptr,
+               ota_hook_fn_t on_resume = nullptr) {
+        _role = role;
+        _fw_version = fw_version;
+        _on_pause = on_pause;
+        _on_resume = on_resume;
+
+        uint8_t mac[6] = {0};
+        esp_wifi_get_mac(WIFI_IF_STA, mac);
+        snprintf(_mac_str, sizeof(_mac_str), "%02X:%02X:%02X:%02X:%02X:%02X",
+                 mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+        snprintf(_device_id, sizeof(_device_id), "CSI-%s-%02X%02X",
+                 (strcmp(role, "tx") == 0) ? "TX" : "RX", mac[4], mac[5]);
+
+        _cmd_udp.begin(FLEET_CMD_PORT);
+        _last_hb_ms = 0;
+        _started = true;
+        sendHeartbeat();
+    }
+
+    const char *deviceId() const { return _device_id; }
+
+    void poll() {
+        if (!_started || WiFi.status() != WL_CONNECTED) {
+            return;
+        }
+
+        unsigned long now = millis();
+        if (_last_hb_ms == 0 || (now - _last_hb_ms) >= 5000) {
+            _last_hb_ms = now;
+            sendHeartbeat();
+        }
+
+        int pkt_len = _cmd_udp.parsePacket();
+        if (pkt_len > 0) {
+            char buf[512];
+            int n = _cmd_udp.read(buf, sizeof(buf) - 1);
+            if (n > 0) {
+                buf[n] = '\0';
+                handleCommand(String(buf));
+            }
+        }
+    }
+
+private:
+    WiFiUDP _cmd_udp;
+    WiFiUDP _fb_udp;
+    const char *_role = "rx";
+    const char *_fw_version = "1.0.0";
+    ota_hook_fn_t _on_pause = nullptr;
+    ota_hook_fn_t _on_resume = nullptr;
+    char _device_id[24] = {0};
+    char _mac_str[20] = {0};
+    unsigned long _last_hb_ms = 0;
+    bool _started = false;
+
+    void sendJson(const String &payload) {
+        if (WiFi.status() != WL_CONNECTED) {
+            return;
+        }
+        _fb_udp.beginPacket(HOST_UDP_IP, FLEET_FEEDBACK_PORT);
+        _fb_udp.write(reinterpret_cast<const uint8_t *>(payload.c_str()), payload.length());
+        _fb_udp.endPacket();
+    }
+
+    void sendHeartbeat() {
+        char json[320];
+        snprintf(
+            json, sizeof(json),
+            "{\"type\":\"heartbeat\",\"id\":\"%s\",\"role\":\"%s\",\"mac\":\"%s\","
+            "\"ip\":\"%s\",\"fw\":\"%s\",\"rssi\":%d,\"ch\":%d,\"uptime_s\":%lu}",
+            _device_id, _role, _mac_str,
+            WiFi.localIP().toString().c_str(),
+            _fw_version, WiFi.RSSI(), WiFi.channel(),
+            static_cast<unsigned long>(millis() / 1000));
+        sendJson(String(json));
+    }
+
+    void sendEvent(const char *event, const char *version, int code, const String &reason) {
+        String safe_reason = reason;
+        safe_reason.replace("\"", "'");
+        safe_reason.replace("\n", " ");
+        safe_reason.replace("\r", "");
+
+        String json = "{\"type\":\"ota_feedback\",\"id\":\"";
+        json += _device_id;
+        json += "\",\"role\":\"";
+        json += _role;
+        json += "\",\"event\":\"";
+        json += event;
+        json += "\",\"version\":\"";
+        json += version;
+        json += "\",\"code\":";
+        json += String(code);
+        json += ",\"reason\":\"";
+        json += safe_reason;
+        json += "\"}";
+        sendJson(json);
+    }
+
+    static String extractField(const String &json, const char *key) {
+        String pattern = String("\"") + key + "\":\"";
+        int idx = json.indexOf(pattern);
+        if (idx < 0) return "";
+        int start = idx + pattern.length();
+        int end = json.indexOf('"', start);
+        if (end < 0) return "";
+        return json.substring(start, end);
+    }
+
+    bool matchesTarget(const String &target) const {
+        if (target == "ALL") return true;
+        if (target == "ALL_TX" && strcmp(_role, "tx") == 0) return true;
+        if (target == "ALL_RX" && strcmp(_role, "rx") == 0) return true;
+        return target.equalsIgnoreCase(_device_id) || target.equalsIgnoreCase(_mac_str);
+    }
+
+    void handleCommand(const String &json) {
+        String cmd = extractField(json, "cmd");
+        if (cmd != "ota") {
+            return;
+        }
+
+        String target = extractField(json, "target");
+        if (!matchesTarget(target)) {
+            return;
+        }
+
+        String token = extractField(json, "token");
+        String url = extractField(json, "url");
+        String version = extractField(json, "version");
+
+        if (token != String(OTA_TOKEN)) {
+            sendEvent("ota_error", version.c_str(), -401, "Invalid OTA token");
+            return;
+        }
+
+        if (url.length() < 8) {
+            sendEvent("ota_error", version.c_str(), -400, "Missing or invalid firmware URL");
+            return;
+        }
+
+        sendEvent("ota_start", version.c_str(), 0, "Downloading " + url);
+        if (_on_pause) {
+            _on_pause();
+        }
+        delay(100);
+
+        WiFiClient client;
+        httpUpdate.rebootOnUpdate(false);
+        t_httpUpdate_return ret = httpUpdate.update(client, url);
+
+        if (ret == HTTP_UPDATE_OK) {
+            sendEvent("ota_success", version.c_str(), 200, "Flash verified, rebooting");
+            delay(250);
+            ESP.restart();
+        } else if (ret == HTTP_UPDATE_NO_UPDATES) {
+            sendEvent("ota_error", version.c_str(), 304, "No update available");
+        } else {
+            int err_code = httpUpdate.getLastError();
+            String err_str = httpUpdate.getLastErrorString();
+            sendEvent("ota_error", version.c_str(), err_code, err_str);
+        }
+
+        if (_on_resume) {
+            _on_resume();
+        }
+    }
+};

@@ -1,0 +1,715 @@
+"""ESP32 Wi-Fi CSI Studio — Unified PyQt5 App (Live CSI Heatmap + Fleet OTA Manager)."""
+
+import csv
+import functools
+import http.server
+import json
+import os
+import re
+import socket
+import socketserver
+import subprocess
+import sys
+import threading
+import time
+from collections import deque
+from datetime import datetime
+from pathlib import Path
+from typing import Dict, Optional
+
+import matplotlib
+matplotlib.use("Qt5Agg")
+import numpy as np
+from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas
+from matplotlib.figure import Figure
+from PyQt5.QtCore import Qt, QThread, QTimer, pyqtSignal
+from PyQt5.QtGui import QColor, QFont
+from PyQt5.QtWidgets import (
+    QApplication,
+    QComboBox,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QMessageBox,
+    QPushButton,
+    QTableWidget,
+    QTableWidgetItem,
+    QTabWidget,
+    QTextEdit,
+    QVBoxLayout,
+    QWidget,
+)
+
+# Ensure local imports work regardless of current working directory
+HOST_DIR = Path(__file__).resolve().parent
+REPO_ROOT = HOST_DIR.parent
+if str(HOST_DIR) not in sys.path:
+    sys.path.insert(0, str(HOST_DIR))
+
+from csi_receiver import parse_csi_line
+from dsp.csi_dsp import PresenceDetector
+
+CSI_UDP_PORT = 5555
+FLEET_FEEDBACK_PORT = 5556
+FLEET_CMD_PORT = 5557
+OTA_HTTP_PORT = 8088
+DEFAULT_FQBN = "esp32:esp32:esp32"
+
+TX_SKETCH_DIR = REPO_ROOT / "firmware" / "arduino" / "tx_node"
+RX_SKETCH_DIR = REPO_ROOT / "firmware" / "arduino" / "rx_node"
+OTA_BUILD_DIR = REPO_ROOT / "firmware" / "arduino" / "_ota_build"
+
+
+def get_local_ip() -> str:
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("8.8.8.8", 80))
+        ip = s.getsockname()[0]
+        s.close()
+        return ip
+    except Exception:
+        return "127.0.0.1"
+
+
+def read_fw_version(sketch_dir: Path) -> str:
+    ino = sketch_dir / f"{sketch_dir.name}.ino"
+    if not ino.exists():
+        return "unknown"
+    txt = ino.read_text(encoding="utf-8", errors="ignore")
+    m = re.search(r'#define\s+FW_VERSION\s+"([^"]+)"', txt)
+    return m.group(1) if m else "unknown"
+
+
+def read_default_ota_token() -> str:
+    for d in (RX_SKETCH_DIR, TX_SKETCH_DIR):
+        sec = d / "secrets.h"
+        if sec.exists():
+            txt = sec.read_text(encoding="utf-8", errors="ignore")
+            m = re.search(r'#define\s+OTA_TOKEN\s+"([^"]+)"', txt)
+            if m:
+                return m.group(1)
+    return "csi-ota-2026"
+
+
+class QuietHttpHandler(http.server.SimpleHTTPRequestHandler):
+    def log_message(self, format, *args):
+        pass
+
+
+class LocalOtaHttpServer:
+    """Background HTTP server serving compiled .bin files from OTA_BUILD_DIR."""
+
+    def __init__(self, directory: Path, port: int = OTA_HTTP_PORT) -> None:
+        self.directory = directory
+        self.port = port
+        self._httpd: Optional[socketserver.TCPServer] = None
+        self._thread: Optional[threading.Thread] = None
+
+    def start(self) -> None:
+        if self._httpd is not None:
+            return
+        self.directory.mkdir(parents=True, exist_ok=True)
+        handler = functools.partial(QuietHttpHandler, directory=str(self.directory))
+        socketserver.TCPServer.allow_reuse_address = True
+        self._httpd = socketserver.TCPServer(("0.0.0.0", self.port), handler)
+        self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        if self._httpd is not None:
+            self._httpd.shutdown()
+            self._httpd.server_close()
+            self._httpd = None
+
+
+class CompileWorker(QThread):
+    """Runs arduino-cli compile --output-dir in background thread."""
+
+    log_line = pyqtSignal(str)
+    finished_ok = pyqtSignal(str, str, str)  # role, bin_filename, fw_version
+    finished_err = pyqtSignal(str)
+
+    def __init__(self, role: str, sketch_dir: Path, fqbn: str = DEFAULT_FQBN) -> None:
+        super().__init__()
+        self.role = role
+        self.sketch_dir = sketch_dir
+        self.fqbn = fqbn
+
+    def run(self) -> None:
+        fw_ver = read_fw_version(self.sketch_dir)
+        out_dir = OTA_BUILD_DIR / self.role
+        out_dir.mkdir(parents=True, exist_ok=True)
+
+        cmd = [
+            "arduino-cli",
+            "compile",
+            "--fqbn",
+            self.fqbn,
+            "--output-dir",
+            str(out_dir),
+            str(self.sketch_dir),
+        ]
+        self.log_line.emit(f"[BUILD] Compiling {self.role} (v{fw_ver})...")
+        try:
+            proc = subprocess.run(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+            if proc.returncode != 0:
+                self.finished_err.emit(proc.stdout[-800:] if proc.stdout else "Compile failed")
+                return
+
+            bin_src = out_dir / f"{self.sketch_dir.name}.ino.bin"
+            if not bin_src.exists():
+                self.finished_err.emit(f"Compiled binary not found: {bin_src}")
+                return
+
+            rel_url_path = f"{self.role}/{bin_src.name}"
+            self.finished_ok.emit(self.role, rel_url_path, fw_ver)
+        except Exception as exc:
+            self.finished_err.emit(str(exc))
+
+
+class LiveCsiTab(QWidget):
+    """Tab 1: Live AGC-normalized 52-subcarrier CSI Heatmap + Hybrid Presence + CSV Recorder."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.window_frames = 150
+        self.n_subcarriers = 52
+        self.detector = PresenceDetector(window_size=25, calib_frames=120, motion_mult=3.2, static_mult=5.0)
+
+        self.buffer = deque(
+            [np.zeros(self.n_subcarriers, dtype=np.float32) for _ in range(self.window_frames)],
+            maxlen=self.window_frames,
+        )
+        self.motion_buf = deque([0.0] * self.window_frames, maxlen=self.window_frames)
+        self.static_buf = deque([0.0] * self.window_frames, maxlen=self.window_frames)
+
+        self._sock: Optional[socket.socket] = None
+        self._running = False
+        self._last_state = "WAITING"
+        self._pkt_count = 0
+        self._fps_t0 = time.monotonic()
+        self._last_rssi = 0
+
+        # CSV recording state
+        self._rec_file = None
+        self._rec_writer = None
+        self._rec_label = "0_empty"
+        self._rec_frames = 0
+
+        self._build_ui()
+
+        self._timer = QTimer(self)
+        self._timer.timeout.connect(self._poll_csi)
+        self.start_udp()
+
+    def _build_ui(self) -> None:
+        layout = QVBoxLayout(self)
+
+        # Top control bar
+        bar = QHBoxLayout()
+        self.btn_toggle = QPushButton("Stop UDP:5555")
+        self.btn_toggle.clicked.connect(self._toggle_udp)
+        bar.addWidget(self.btn_toggle)
+
+        self.btn_calib = QPushButton("Re-Calibrate Empty Room (c)")
+        self.btn_calib.clicked.connect(self.recalibrate)
+        bar.addWidget(self.btn_calib)
+
+        bar.addSpacing(16)
+        bar.addWidget(QLabel("Dataset Label:"))
+        self.cmb_label = QComboBox()
+        self.cmb_label.addItems(["0_empty", "1_sitting", "1_walking", "2_people", "3_people"])
+        bar.addWidget(self.cmb_label)
+
+        self.btn_record = QPushButton("Start CSV Record")
+        self.btn_record.clicked.connect(self._toggle_record)
+        bar.addWidget(self.btn_record)
+
+        bar.addStretch(1)
+        self.lbl_stats = QLabel("0.0 Hz | RSSI: -- dBm")
+        self.lbl_stats.setFont(QFont("Consolas", 10, QFont.Bold))
+        bar.addWidget(self.lbl_stats)
+        layout.addLayout(bar)
+
+        # Status banner
+        self.lbl_status = QLabel("WAITING FOR WIRELESS CSI PACKETS ON UDP:5555...")
+        self.lbl_status.setAlignment(Qt.AlignCenter)
+        self.lbl_status.setFont(QFont("Segoe UI", 13, QFont.Bold))
+        self.lbl_status.setStyleSheet(
+            "background-color: #64748b; color: white; padding: 8px; border-radius: 6px;"
+        )
+        layout.addWidget(self.lbl_status)
+
+        # Embedded Matplotlib figure
+        self.fig = Figure(figsize=(10, 5.8), dpi=100)
+        self.canvas = FigureCanvas(self.fig)
+        gs = self.fig.add_gridspec(2, 1, height_ratios=[3, 1.35], hspace=0.22)
+        self.ax_map = self.fig.add_subplot(gs[0])
+        self.ax_det = self.fig.add_subplot(gs[1], sharex=self.ax_map)
+
+        self.img = self.ax_map.imshow(
+            np.array(self.buffer).T,
+            aspect="auto",
+            origin="lower",
+            cmap="viridis",
+            vmin=0.0,
+            vmax=0.28,
+        )
+        self.ax_map.set_title("AGC-Normalized 52 Active Subcarriers (802.11n OFDM)")
+        self.ax_map.set_ylabel("Subcarrier (0..51)")
+        self.fig.colorbar(self.img, ax=self.ax_map, label="Normalized Amp")
+
+        x_axis = range(self.window_frames)
+        (self.motion_line,) = self.ax_det.plot(x_axis, list(self.motion_buf), color="#2563eb", lw=1.8, label="Motion (M)")
+        (self.static_line,) = self.ax_det.plot(x_axis, list(self.static_buf), color="#f97316", lw=1.8, label="Static Shift (S)")
+        self.ax_det.axhline(1.0, color="#ef4444", ls="--", lw=1.3, label="Threshold (1.0)")
+        self.ax_det.set_ylim(0, 3.0)
+        self.ax_det.set_xlabel("Frame History (Time)")
+        self.ax_det.set_ylabel("Ratio")
+        self.ax_det.grid(True, alpha=0.3)
+        self.ax_det.legend(loc="upper left", ncol=3, fontsize=9)
+
+        layout.addWidget(self.canvas)
+
+    def start_udp(self) -> None:
+        if self._running:
+            return
+        try:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind(("0.0.0.0", CSI_UDP_PORT))
+            sock.setblocking(False)
+            self._sock = sock
+            self._running = True
+            self._timer.start(50)
+            self.btn_toggle.setText(f"Stop UDP:{CSI_UDP_PORT}")
+        except OSError as exc:
+            QMessageBox.critical(self, "UDP Error", f"Could not bind UDP:{CSI_UDP_PORT}: {exc}")
+
+    def stop_udp(self) -> None:
+        self._timer.stop()
+        self._running = False
+        if self._sock is not None:
+            self._sock.close()
+            self._sock = None
+        self.btn_toggle.setText(f"Start UDP:{CSI_UDP_PORT}")
+        self._stop_record()
+
+    def _toggle_udp(self) -> None:
+        if self._running:
+            self.stop_udp()
+        else:
+            self.start_udp()
+
+    def recalibrate(self) -> None:
+        self.detector.reset_calibration()
+        self._last_state = "CALIBRATING"
+
+    def _toggle_record(self) -> None:
+        if self._rec_file is not None:
+            self._stop_record()
+            return
+        self._rec_label = self.cmb_label.currentText()
+        out_dir = REPO_ROOT / "datasets" / "raw"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+        out_path = out_dir / f"{self._rec_label}_{ts}.csv"
+        self._rec_file = out_path.open("w", newline="", encoding="utf-8")
+        self._rec_writer = csv.writer(self._rec_file)
+        self._rec_writer.writerow(["host_ts", "seq", "esp_ts_us", "mac", "rssi", "channel", "label", "amplitudes"])
+        self._rec_frames = 0
+        self.btn_record.setText("Stop Record (0)")
+        self.btn_record.setStyleSheet("background-color: #dc2626; color: white; font-weight: bold;")
+
+    def _stop_record(self) -> None:
+        if self._rec_file is not None:
+            self._rec_file.close()
+            self._rec_file = None
+            self._rec_writer = None
+            self.btn_record.setText("Start CSV Record")
+            self.btn_record.setStyleSheet("")
+
+    def _poll_csi(self) -> None:
+        if not self._sock:
+            return
+        updated = False
+        for _ in range(25):
+            try:
+                data, _addr = self._sock.recvfrom(4096)
+            except BlockingIOError:
+                break
+            except OSError:
+                break
+
+            line = data.decode("utf-8", errors="ignore").strip()
+            parsed = parse_csi_line(line)
+            if not parsed:
+                continue
+
+            seq, ts_us, mac, rssi, ch, amps = parsed
+            self._last_rssi = rssi
+            self._pkt_count += 1
+
+            if self._rec_writer is not None:
+                self._rec_writer.writerow([
+                    f"{time.time():.6f}", seq, ts_us, mac, rssi, ch, self._rec_label,
+                    " ".join(f"{a:.2f}" for a in amps),
+                ])
+                self._rec_frames += 1
+
+            clean_vec, m_ratio, s_ratio, state = self.detector.process(amps)
+            self.buffer.append(clean_vec)
+            self.motion_buf.append(m_ratio)
+            self.static_buf.append(s_ratio)
+            self._last_state = state
+            updated = True
+
+        now = time.monotonic()
+        if now - self._fps_t0 >= 1.0:
+            hz = self._pkt_count / (now - self._fps_t0)
+            self.lbl_stats.setText(f"{hz:.1f} Hz | RSSI: {self._last_rssi} dBm")
+            self._pkt_count = 0
+            self._fps_t0 = now
+            if self._rec_file is not None:
+                self.btn_record.setText(f"Stop Record ({self._rec_frames})")
+
+        if not updated:
+            return
+
+        self.img.set_data(np.array(self.buffer).T)
+        m_vals = list(self.motion_buf)
+        s_vals = list(self.static_buf)
+        self.motion_line.set_ydata(m_vals)
+        self.static_line.set_ydata(s_vals)
+        top = max(2.5, max(m_vals) * 1.2, max(s_vals) * 1.2)
+        self.ax_det.set_ylim(0, top)
+        self.canvas.draw_idle()
+
+        if self._last_state == "CALIBRATING":
+            pct = int(self.detector.calib_progress * 100)
+            self.lbl_status.setText(f"CALIBRATING EMPTY BASELINE: {pct}%")
+            self.lbl_status.setStyleSheet("background-color: #f59e0b; color: white; padding: 8px; border-radius: 6px;")
+        elif self._last_state == "MOTION":
+            self.lbl_status.setText(f"MOTION DETECTED   (M={m_vals[-1]:.2f}x  |  S={s_vals[-1]:.2f}x)")
+            self.lbl_status.setStyleSheet("background-color: #dc2626; color: white; padding: 8px; border-radius: 6px;")
+        elif self._last_state == "OCCUPIED (STATIC)":
+            self.lbl_status.setText(f"OCCUPIED — STATIC PRESENCE   (S={s_vals[-1]:.2f}x  |  M={m_vals[-1]:.2f}x)")
+            self.lbl_status.setStyleSheet("background-color: #ea580c; color: white; padding: 8px; border-radius: 6px;")
+        else:
+            self.lbl_status.setText(f"EMPTY   (M={m_vals[-1]:.2f}x  |  S={s_vals[-1]:.2f}x)")
+            self.lbl_status.setStyleSheet("background-color: #16a34a; color: white; padding: 8px; border-radius: 6px;")
+
+
+class FleetOtaTab(QWidget):
+    """Tab 2: Auto-discovered ESP32 Fleet Table + Local HTTP Pull OTA + Live Feedback."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.devices: Dict[str, dict] = {}
+        self.pending_ota_target: Dict[str, str] = {}  # dev_id -> expected fw_version
+        self.local_ip = get_local_ip()
+        self.http_server = LocalOtaHttpServer(OTA_BUILD_DIR, OTA_HTTP_PORT)
+        self.http_server.start()
+        self._worker: Optional[CompileWorker] = None
+
+        self._fb_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self._fb_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self._fb_sock.bind(("0.0.0.0", FLEET_FEEDBACK_PORT))
+        self._fb_sock.setblocking(False)
+
+        self._cmd_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+
+        self._build_ui()
+
+        self._poll_timer = QTimer(self)
+        self._poll_timer.timeout.connect(self._poll_fleet)
+        self._poll_timer.start(250)
+
+    def _build_ui(self) -> None:
+        layout = QVBoxLayout(self)
+
+        # Info header
+        info = QLabel(
+            f"Local Fleet OTA Server: http://{self.local_ip}:{OTA_HTTP_PORT}  |  "
+            f"Feedback UDP:{FLEET_FEEDBACK_PORT}  |  Command UDP:{FLEET_CMD_PORT}"
+        )
+        info.setFont(QFont("Consolas", 9, QFont.Bold))
+        layout.addWidget(info)
+
+        # Device table
+        self.table = QTableWidget(0, 8)
+        self.table.setHorizontalHeaderLabels([
+            "Device ID", "Role", "MAC", "IP", "FW Version", "RSSI", "Status", "Last Seen"
+        ])
+        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.table.setSelectionBehavior(QTableWidget.SelectRows)
+        self.table.setEditTriggers(QTableWidget.NoEditTriggers)
+        layout.addWidget(self.table, stretch=2)
+
+        # OTA controls
+        ctrl = QHBoxLayout()
+        ctrl.addWidget(QLabel("Target:"))
+        self.cmb_target = QComboBox()
+        self.cmb_target.addItems(["Selected Device", "ALL_RX", "ALL_TX"])
+        ctrl.addWidget(self.cmb_target)
+
+        ctrl.addWidget(QLabel("Firmware:"))
+        self.cmb_fw = QComboBox()
+        self.cmb_fw.addItems(["rx_node", "tx_node"])
+        ctrl.addWidget(self.cmb_fw)
+
+        ctrl.addWidget(QLabel("OTA Token:"))
+        self.ed_token = QLineEdit(read_default_ota_token())
+        self.ed_token.setEchoMode(QLineEdit.Password)
+        self.ed_token.setFixedWidth(140)
+        ctrl.addWidget(self.ed_token)
+
+        self.btn_ota = QPushButton("Compile & Push OTA")
+        self.btn_ota.setStyleSheet(
+            "background-color: #2563eb; color: white; font-weight: bold; padding: 6px 14px;"
+        )
+        self.btn_ota.clicked.connect(self._start_ota_pipeline)
+        ctrl.addWidget(self.btn_ota)
+        ctrl.addStretch(1)
+        layout.addLayout(ctrl)
+
+        # Colored feedback log
+        self.log_box = QTextEdit()
+        self.log_box.setReadOnly(True)
+        self.log_box.setFont(QFont("Consolas", 9))
+        layout.addWidget(self.log_box, stretch=2)
+
+        self._log("INFO", "Fleet OTA Manager ready. Waiting for ESP32 heartbeats on UDP:5556...")
+
+    def _log(self, level: str, msg: str) -> None:
+        ts = datetime.now().strftime("%H:%M:%S")
+        colors = {
+            "INFO": "#334155",
+            "OK": "#15803d",
+            "WARN": "#b45309",
+            "ERR": "#b91c1c",
+            "OTA": "#1d4ed8",
+        }
+        color = colors.get(level, "#0f172a")
+        self.log_box.append(f'<span style="color:{color}"><b>[{ts}] [{level}]</b> {msg}</span>')
+
+    def _poll_fleet(self) -> None:
+        now = time.time()
+        changed = False
+
+        while True:
+            try:
+                data, addr = self._fb_sock.recvfrom(2048)
+            except BlockingIOError:
+                break
+            except OSError:
+                break
+
+            try:
+                msg = json.loads(data.decode("utf-8", errors="ignore"))
+            except json.JSONDecodeError:
+                continue
+
+            msg_type = msg.get("type")
+            dev_id = msg.get("id", "UNKNOWN")
+
+            if msg_type == "heartbeat":
+                fw = msg.get("fw", "?")
+                status = "ONLINE"
+                if dev_id in self.pending_ota_target:
+                    expected = self.pending_ota_target[dev_id]
+                    if fw == expected:
+                        status = f"VERIFIED v{fw}"
+                        self._log("OK", f"{dev_id} rebooted and VERIFIED on v{fw}!")
+                        del self.pending_ota_target[dev_id]
+                    else:
+                        status = f"ONLINE (fw v{fw})"
+
+                self.devices[dev_id] = {
+                    "id": dev_id,
+                    "role": msg.get("role", "?").upper(),
+                    "mac": msg.get("mac", "?"),
+                    "ip": msg.get("ip", addr[0]),
+                    "fw": fw,
+                    "rssi": msg.get("rssi", 0),
+                    "status": status,
+                    "last_seen": now,
+                }
+                changed = True
+
+            elif msg_type == "ota_feedback":
+                ev = msg.get("event", "")
+                ver = msg.get("version", "")
+                code = msg.get("code", 0)
+                reason = msg.get("reason", "")
+
+                if dev_id in self.devices:
+                    self.devices[dev_id]["last_seen"] = now
+                    if ev == "ota_start":
+                        self.devices[dev_id]["status"] = f"UPDATING -> v{ver}"
+                        self._log("OTA", f"{dev_id}: OTA started -> v{ver} ({reason})")
+                    elif ev == "ota_success":
+                        self.devices[dev_id]["status"] = f"REBOOTING -> v{ver}"
+                        self._log("OK", f"{dev_id}: Flash OK ({reason}) — waiting for reboot heartbeat...")
+                    elif ev == "ota_error":
+                        self.devices[dev_id]["status"] = f"ERROR ({code})"
+                        self._log("ERR", f"{dev_id}: OTA FAILED [code={code}] -> {reason}")
+                        self.pending_ota_target.pop(dev_id, None)
+                    changed = True
+
+        # Mark stale devices OFFLINE (>15s without heartbeat)
+        for dev in self.devices.values():
+            age = now - dev["last_seen"]
+            if age > 15.0 and not dev["status"].startswith(("UPDATING", "REBOOTING")):
+                if dev["status"] != "OFFLINE":
+                    dev["status"] = "OFFLINE"
+                    changed = True
+
+        if changed or self.devices:
+            self._refresh_table(now)
+
+    def _refresh_table(self, now: float) -> None:
+        selected_id = self._get_selected_device_id()
+        sorted_ids = sorted(self.devices.keys())
+        self.table.setRowCount(len(sorted_ids))
+
+        for row, dev_id in enumerate(sorted_ids):
+            d = self.devices[dev_id]
+            age_s = int(max(0, now - d["last_seen"]))
+            vals = [
+                d["id"],
+                d["role"],
+                d["mac"],
+                d["ip"],
+                f"v{d['fw']}",
+                f"{d['rssi']} dBm",
+                d["status"],
+                f"{age_s}s ago",
+            ]
+            for col, text in enumerate(vals):
+                item = QTableWidgetItem(text)
+                if col == 6:
+                    if "VERIFIED" in text or text == "ONLINE":
+                        item.setForeground(QColor("#15803d"))
+                    elif "ERROR" in text or text == "OFFLINE":
+                        item.setForeground(QColor("#b91c1c"))
+                    else:
+                        item.setForeground(QColor("#1d4ed8"))
+                self.table.setItem(row, col, item)
+            if dev_id == selected_id:
+                self.table.selectRow(row)
+
+    def _get_selected_device_id(self) -> Optional[str]:
+        rows = self.table.selectionModel().selectedRows()
+        if not rows:
+            return None
+        item = self.table.item(rows[0].row(), 0)
+        return item.text() if item else None
+
+    def _start_ota_pipeline(self) -> None:
+        if self._worker is not None and self._worker.isRunning():
+            return
+
+        target_mode = self.cmb_target.currentText()
+        fw_choice = self.cmb_fw.currentText()
+        role = "rx" if fw_choice == "rx_node" else "tx"
+        sketch_dir = RX_SKETCH_DIR if role == "rx" else TX_SKETCH_DIR
+
+        if target_mode == "Selected Device":
+            sel = self._get_selected_device_id()
+            if not sel or sel not in self.devices:
+                QMessageBox.warning(self, "No Target", "Select an online ESP32 row in the table first.")
+                return
+            self._target_ids = [sel]
+        elif target_mode == "ALL_RX":
+            self._target_ids = [k for k, v in self.devices.items() if v["role"] == "RX"]
+        else:
+            self._target_ids = [k for k, v in self.devices.items() if v["role"] == "TX"]
+
+        if not self._target_ids:
+            QMessageBox.warning(self, "No Devices", f"No discovered devices match '{target_mode}'.")
+            return
+
+        self.btn_ota.setEnabled(False)
+        self._worker = CompileWorker(role, sketch_dir)
+        self._worker.log_line.connect(lambda m: self._log("INFO", m))
+        self._worker.finished_ok.connect(self._on_compile_ok)
+        self._worker.finished_err.connect(self._on_compile_err)
+        self._worker.start()
+
+    def _on_compile_err(self, err_msg: str) -> None:
+        self.btn_ota.setEnabled(True)
+        self._log("ERR", f"Compile failed: {err_msg}")
+
+    def _on_compile_ok(self, role: str, rel_bin_path: str, fw_ver: str) -> None:
+        self.btn_ota.setEnabled(True)
+        url = f"http://{self.local_ip}:{OTA_HTTP_PORT}/{rel_bin_path}"
+        token = self.ed_token.text().strip()
+        self._log("OK", f"Compiled {role} v{fw_ver} -> serving at {url}")
+
+        for dev_id in self._target_ids:
+            dev = self.devices.get(dev_id)
+            if not dev:
+                continue
+            payload = json.dumps({
+                "cmd": "ota",
+                "target": dev_id,
+                "token": token,
+                "url": url,
+                "version": fw_ver,
+            }).encode("utf-8")
+
+            self.pending_ota_target[dev_id] = fw_ver
+            self._cmd_sock.sendto(payload, (dev["ip"], FLEET_CMD_PORT))
+            self._log("OTA", f"Sent OTA command -> {dev_id} ({dev['ip']}:{FLEET_CMD_PORT}) for v{fw_ver}")
+
+    def shutdown(self) -> None:
+        self._poll_timer.stop()
+        self.http_server.stop()
+        self._fb_sock.close()
+        self._cmd_sock.close()
+
+
+class CsiStudioWindow(QMainWindow):
+    def __init__(self) -> None:
+        super().__init__()
+        self.setWindowTitle("ESP32 Wi-Fi CSI Studio — Live Presence & Fleet OTA")
+        self.resize(1200, 780)
+
+        self.tabs = QTabWidget()
+        self.live_tab = LiveCsiTab()
+        self.ota_tab = FleetOtaTab()
+
+        self.tabs.addTab(self.live_tab, "Live CSI & Presence")
+        self.tabs.addTab(self.ota_tab, "Fleet & OTA Manager")
+        self.setCentralWidget(self.tabs)
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key_C and self.tabs.currentWidget() is self.live_tab:
+            self.live_tab.recalibrate()
+        super().keyPressEvent(event)
+
+    def closeEvent(self, event):
+        self.live_tab.stop_udp()
+        self.ota_tab.shutdown()
+        super().closeEvent(event)
+
+
+def main() -> None:
+    app = QApplication(sys.argv)
+    win = CsiStudioWindow()
+    win.show()
+    sys.exit(app.exec_())
+
+
+if __name__ == "__main__":
+    main()

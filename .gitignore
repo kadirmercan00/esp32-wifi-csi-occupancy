@@ -18,8 +18,9 @@ venv/
 datasets/raw/*.csv
 datasets/raw/*.bin
 
-# Local Wi-Fi credentials (NEVER commit!)
+# Local Wi-Fi credentials & OTA temp builds (NEVER commit!)
 **/secrets.h
+firmware/arduino/_ota_build/
 
 # IDE / OS
 .vscode/

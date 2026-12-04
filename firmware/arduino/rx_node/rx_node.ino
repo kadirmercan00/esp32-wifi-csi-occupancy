@@ -1,10 +1,10 @@
 /**
  * @file rx_node.ino
- * @brief Non-Blocking Wi-Fi CSI Receiver (USB Serial + Wireless UDP Streaming)
+ * @brief Non-Blocking Wi-Fi CSI Receiver (Wireless UDP + Local LAN OTA Agent)
  *
- * Captures raw 802.11n OFDM CSI in the Wi-Fi driver callback, pushes records
- * into a FreeRTOS queue, and streams CSI_DATA lines either wirelessly via UDP
- * (when `secrets.h` is present) or over 921600 baud USB Serial.
+ * Captures raw 802.11n OFDM CSI in the Wi-Fi driver callback, queues records
+ * via FreeRTOS, streams CSI_DATA over UDP:5555, sends 5s heartbeats to :5556,
+ * and supports instant local HTTP Pull OTA via UDP:5557 with live feedback.
  */
 
 #include <Arduino.h>
@@ -20,6 +20,9 @@
 #define FILTER_TX_MAC_ENABLED 0
 #endif
 
+#include "csi_ota_agent.h"
+
+#define FW_VERSION          "1.1.0"
 #define DEFAULT_CSI_CHANNEL 11
 #define CSI_MAX_BYTES       384
 #define CSI_QUEUE_LEN       24
@@ -35,6 +38,7 @@ typedef struct {
 
 static QueueHandle_t s_csi_queue = nullptr;
 static volatile uint32_t s_dropped_frames = 0;
+static CsiOtaAgent g_ota;
 
 #if USE_UDP_STREAM
 static WiFiUDP g_udp;
@@ -79,6 +83,16 @@ static void promiscuous_rx_cb(void *buf, wifi_promiscuous_pkt_type_t type) {
     (void)type;
 }
 
+static void pause_csi_for_ota() {
+    esp_wifi_set_csi(false);
+    esp_wifi_set_promiscuous(false);
+}
+
+static void resume_csi_after_ota() {
+    esp_wifi_set_promiscuous(true);
+    esp_wifi_set_csi(true);
+}
+
 void setup() {
     Serial.begin(921600);
     delay(300);
@@ -102,7 +116,9 @@ void setup() {
     }
     if (WiFi.status() == WL_CONNECTED) {
         g_udp_ready = true;
-        Serial.printf("CSI_RX_UDP_READY,IP=%s,CH=%d,TARGET=%s:%d\n",
+        g_ota.begin("rx", FW_VERSION, pause_csi_for_ota, resume_csi_after_ota);
+        Serial.printf("CSI_RX_UDP_READY,ID=%s,FW=%s,IP=%s,CH=%d,TARGET=%s:%d\n",
+                      g_ota.deviceId(), FW_VERSION,
                       WiFi.localIP().toString().c_str(),
                       WiFi.channel(),
                       HOST_UDP_IP,
@@ -138,15 +154,18 @@ void setup() {
     ESP_ERROR_CHECK(esp_wifi_set_csi_rx_cb(wifi_csi_rx_cb, nullptr));
     ESP_ERROR_CHECK(esp_wifi_set_csi(true));
 
-    Serial.printf("CSI_RX_READY,CH=%d,UDP=%d\n", WiFi.channel(), USE_UDP_STREAM);
+    Serial.printf("CSI_RX_READY,ID=%s,FW=%s,CH=%d,UDP=%d\n",
+                  g_ota.deviceId(), FW_VERSION, WiFi.channel(), USE_UDP_STREAM);
 }
 
 void loop() {
+    g_ota.poll();
+
     static uint32_t seq = 0;
     static char line_buf[1400];
     csi_frame_t frame;
 
-    if (xQueueReceive(s_csi_queue, &frame, pdMS_TO_TICKS(100)) == pdTRUE) {
+    if (xQueueReceive(s_csi_queue, &frame, pdMS_TO_TICKS(20)) == pdTRUE) {
         seq++;
         int pos = snprintf(
             line_buf, sizeof(line_buf),
