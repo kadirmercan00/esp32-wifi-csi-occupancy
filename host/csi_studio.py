@@ -63,6 +63,108 @@ TX_SKETCH_DIR = REPO_ROOT / "firmware" / "arduino" / "tx_node"
 RX_SKETCH_DIR = REPO_ROOT / "firmware" / "arduino" / "rx_node"
 OTA_BUILD_DIR = REPO_ROOT / "firmware" / "arduino" / "_ota_build"
 
+DARK_STYLESHEET = """
+QMainWindow, QWidget {
+    background-color: #0b1120;
+    color: #e2e8f0;
+    font-family: 'Segoe UI', sans-serif;
+    font-size: 10pt;
+}
+QTabWidget::pane {
+    border: 1px solid #1e293b;
+    background-color: #0f172a;
+    border-radius: 6px;
+}
+QTabBar::tab {
+    background-color: #111827;
+    color: #94a3b8;
+    padding: 9px 18px;
+    margin-right: 4px;
+    border-top-left-radius: 6px;
+    border-top-right-radius: 6px;
+    border: 1px solid #1e293b;
+    border-bottom: none;
+    font-weight: 600;
+}
+QTabBar::tab:selected {
+    background-color: #1e293b;
+    color: #38bdf8;
+    border-color: #334155;
+}
+QTabBar::tab:hover:!selected {
+    background-color: #172033;
+    color: #e2e8f0;
+}
+QPushButton {
+    background-color: #1e293b;
+    color: #e2e8f0;
+    border: 1px solid #334155;
+    border-radius: 5px;
+    padding: 6px 12px;
+    font-weight: 600;
+}
+QPushButton:hover {
+    background-color: #273549;
+    border-color: #38bdf8;
+}
+QPushButton:pressed {
+    background-color: #0f172a;
+}
+QPushButton:disabled {
+    background-color: #111827;
+    color: #475569;
+    border-color: #1e293b;
+}
+QComboBox, QLineEdit {
+    background-color: #111827;
+    color: #f1f5f9;
+    border: 1px solid #334155;
+    border-radius: 5px;
+    padding: 5px 8px;
+}
+QComboBox:hover, QLineEdit:hover {
+    border-color: #38bdf8;
+}
+QComboBox QAbstractItemView {
+    background-color: #111827;
+    color: #f1f5f9;
+    selection-background-color: #1d4ed8;
+}
+QTableWidget {
+    background-color: #0f172a;
+    alternate-background-color: #131c31;
+    color: #e2e8f0;
+    gridline-color: #1e293b;
+    border: 1px solid #1e293b;
+    border-radius: 6px;
+    selection-background-color: #1e3a5f;
+    selection-color: #ffffff;
+}
+QHeaderView::section {
+    background-color: #111827;
+    color: #94a3b8;
+    padding: 6px;
+    border: none;
+    border-bottom: 1px solid #1e293b;
+    border-right: 1px solid #1e293b;
+    font-weight: 700;
+}
+QTextEdit {
+    background-color: #090e1a;
+    color: #e2e8f0;
+    border: 1px solid #1e293b;
+    border-radius: 6px;
+    padding: 6px;
+}
+QCheckBox {
+    spacing: 6px;
+    color: #cbd5e1;
+}
+QLabel {
+    color: #cbd5e1;
+}
+"""
+
 
 def get_local_ip() -> str:
     try:
@@ -251,12 +353,12 @@ class LiveCsiTab(QWidget):
         )
         layout.addWidget(self.lbl_status)
 
-        # Embedded Matplotlib figure
-        self.fig = Figure(figsize=(10, 5.8), dpi=100)
+        # Embedded Matplotlib figure (dark theme)
+        self.fig = Figure(figsize=(10, 5.8), dpi=100, facecolor="#0f172a")
         self.canvas = FigureCanvas(self.fig)
-        gs = self.fig.add_gridspec(2, 1, height_ratios=[3, 1.35], hspace=0.22)
-        self.ax_map = self.fig.add_subplot(gs[0])
-        self.ax_det = self.fig.add_subplot(gs[1], sharex=self.ax_map)
+        gs = self.fig.add_gridspec(2, 1, height_ratios=[3, 1.35], hspace=0.26)
+        self.ax_map = self.fig.add_subplot(gs[0], facecolor="#090e1a")
+        self.ax_det = self.fig.add_subplot(gs[1], sharex=self.ax_map, facecolor="#090e1a")
 
         self.img = self.ax_map.imshow(
             np.array(self.buffer).T,
@@ -266,19 +368,28 @@ class LiveCsiTab(QWidget):
             vmin=0.0,
             vmax=0.28,
         )
-        self.ax_map.set_title("AGC-Normalized 52 Active Subcarriers (802.11n OFDM)")
-        self.ax_map.set_ylabel("Subcarrier (0..51)")
-        self.fig.colorbar(self.img, ax=self.ax_map, label="Normalized Amp")
+        self.ax_map.set_title("AGC-Normalized 52 Active Subcarriers (802.11n OFDM)", color="#f1f5f9", pad=8)
+        self.ax_map.set_ylabel("Subcarrier (0..51)", color="#cbd5e1")
+        cbar = self.fig.colorbar(self.img, ax=self.ax_map)
+        cbar.set_label("Normalized Amp", color="#cbd5e1")
+        cbar.ax.yaxis.set_tick_params(color="#94a3b8", labelcolor="#cbd5e1")
 
         x_axis = range(self.window_frames)
-        (self.motion_line,) = self.ax_det.plot(x_axis, list(self.motion_buf), color="#2563eb", lw=1.8, label="Motion (M)")
-        (self.static_line,) = self.ax_det.plot(x_axis, list(self.static_buf), color="#f97316", lw=1.8, label="Static Shift (S)")
-        self.ax_det.axhline(1.0, color="#ef4444", ls="--", lw=1.3, label="Threshold (1.0)")
+        (self.motion_line,) = self.ax_det.plot(x_axis, list(self.motion_buf), color="#38bdf8", lw=2.0, label="Motion (M)")
+        (self.static_line,) = self.ax_det.plot(x_axis, list(self.static_buf), color="#fb923c", lw=2.0, label="Static Shift (S)")
+        self.ax_det.axhline(1.0, color="#f87171", ls="--", lw=1.4, label="Threshold (1.0)")
         self.ax_det.set_ylim(0, 3.0)
-        self.ax_det.set_xlabel("Frame History (Time)")
-        self.ax_det.set_ylabel("Ratio")
-        self.ax_det.grid(True, alpha=0.3)
-        self.ax_det.legend(loc="upper left", ncol=3, fontsize=9)
+        self.ax_det.set_xlabel("Frame History (Time)", color="#cbd5e1")
+        self.ax_det.set_ylabel("Ratio", color="#cbd5e1")
+        self.ax_det.grid(True, color="#1e293b", alpha=0.8)
+        leg = self.ax_det.legend(loc="upper left", ncol=3, fontsize=9, facecolor="#111827", edgecolor="#334155")
+        for txt in leg.get_texts():
+            txt.set_color("#e2e8f0")
+
+        for ax in (self.ax_map, self.ax_det):
+            ax.tick_params(colors="#94a3b8")
+            for spine in ax.spines.values():
+                spine.set_color("#334155")
 
         layout.addWidget(self.canvas)
 
@@ -495,13 +606,13 @@ class FleetOtaTab(QWidget):
     def _log(self, level: str, msg: str) -> None:
         ts = datetime.now().strftime("%H:%M:%S")
         colors = {
-            "INFO": "#334155",
-            "OK": "#15803d",
-            "WARN": "#b45309",
-            "ERR": "#b91c1c",
-            "OTA": "#1d4ed8",
+            "INFO": "#94a3b8",
+            "OK": "#4ade80",
+            "WARN": "#fbbf24",
+            "ERR": "#f87171",
+            "OTA": "#38bdf8",
         }
-        color = colors.get(level, "#0f172a")
+        color = colors.get(level, "#e2e8f0")
         self.log_box.append(f'<span style="color:{color}"><b>[{ts}] [{level}]</b> {msg}</span>')
 
     def _poll_fleet(self) -> None:
@@ -601,11 +712,11 @@ class FleetOtaTab(QWidget):
                 item = QTableWidgetItem(text)
                 if col == 6:
                     if "VERIFIED" in text or text == "ONLINE":
-                        item.setForeground(QColor("#15803d"))
+                        item.setForeground(QColor("#4ade80"))
                     elif "ERROR" in text or text == "OFFLINE":
-                        item.setForeground(QColor("#b91c1c"))
+                        item.setForeground(QColor("#f87171"))
                     else:
-                        item.setForeground(QColor("#1d4ed8"))
+                        item.setForeground(QColor("#38bdf8"))
                 self.table.setItem(row, col, item)
             if dev_id == selected_id:
                 self.table.selectRow(row)
@@ -941,6 +1052,8 @@ class CsiStudioWindow(QMainWindow):
 
 def main() -> None:
     app = QApplication(sys.argv)
+    app.setStyle("Fusion")
+    app.setStyleSheet(DARK_STYLESHEET)
     win = CsiStudioWindow()
     win.show()
     sys.exit(app.exec_())
