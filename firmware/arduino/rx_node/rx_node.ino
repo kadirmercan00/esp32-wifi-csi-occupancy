@@ -22,7 +22,7 @@
 
 #include "csi_ota_agent.h"
 
-#define FW_VERSION          "1.2.0"
+#define FW_VERSION          "1.3.0"
 #define DEFAULT_CSI_CHANNEL 11
 #define CSI_MAX_BYTES       384
 #define CSI_QUEUE_LEN       24
@@ -129,7 +129,7 @@ void setup() {
                       g_ota.deviceId(), FW_VERSION,
                       WiFi.localIP().toString().c_str(),
                       WiFi.channel(),
-                      HOST_UDP_IP,
+                      g_ota.hostIp().toString().c_str(),
                       HOST_UDP_PORT);
     } else {
         Serial.println("CSI_RX_WARN,wifi_failed_falling_back_to_serial");
@@ -194,7 +194,7 @@ void loop() {
 
 #if USE_UDP_STREAM
         if (g_udp_ready && WiFi.status() == WL_CONNECTED) {
-            g_udp.beginPacket(HOST_UDP_IP, HOST_UDP_PORT);
+            g_udp.beginPacket(g_ota.hostIp(), HOST_UDP_PORT);
             g_udp.write(reinterpret_cast<const uint8_t *>(line_buf), pos);
             g_udp.endPacket();
             return;

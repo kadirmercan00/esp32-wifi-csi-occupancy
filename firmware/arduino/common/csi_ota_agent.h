@@ -2,7 +2,7 @@
 
 /**
  * @file csi_ota_agent.h
- * @brief Local-LAN Fleet Heartbeat + HTTP Pull OTA Agent with Live UDP & Serial Feedback.
+ * @brief Local-LAN Fleet Heartbeat + Dynamic Host Discovery + HTTP Pull OTA Agent.
  */
 
 #include <Arduino.h>
@@ -40,6 +40,11 @@ public:
         _on_pause = on_pause;
         _on_resume = on_resume;
 
+        if (!_host_ip.fromString(HOST_UDP_IP)) {
+            _host_ip = IPAddress(255, 255, 255, 255);
+        }
+        _host_discovered = false;
+
         uint8_t mac[6] = {0};
         esp_wifi_get_mac(WIFI_IF_STA, mac);
         snprintf(_mac_str, sizeof(_mac_str), "%02X:%02X:%02X:%02X:%02X:%02X",
@@ -50,12 +55,15 @@ public:
         _cmd_udp.begin(FLEET_CMD_PORT);
         _last_hb_ms = 0;
         _started = true;
-        Serial.printf("[OTA] Agent ready | ID=%s | FW=v%s | CmdUDP=%d | Feedback=%s:%d\n",
-                      _device_id, _fw_version, FLEET_CMD_PORT, HOST_UDP_IP, FLEET_FEEDBACK_PORT);
+        Serial.printf("[OTA] Agent ready | ID=%s | FW=v%s | CmdUDP=%d | InitialHost=%s:%d\n",
+                      _device_id, _fw_version, FLEET_CMD_PORT,
+                      _host_ip.toString().c_str(), FLEET_FEEDBACK_PORT);
         sendHeartbeat();
     }
 
     const char *deviceId() const { return _device_id; }
+    IPAddress hostIp() const { return _host_ip; }
+    bool hasDiscoveredHost() const { return _host_discovered; }
 
     void poll() {
         if (!_started || WiFi.status() != WL_CONNECTED) {
@@ -70,12 +78,14 @@ public:
 
         int pkt_len = _cmd_udp.parsePacket();
         if (pkt_len > 0) {
+            IPAddress sender = _cmd_udp.remoteIP();
             char buf[512];
             int n = _cmd_udp.read(buf, sizeof(buf) - 1);
             if (n > 0) {
                 buf[n] = '\0';
-                Serial.printf("[OTA] UDP cmd received (%d bytes): %s\n", n, buf);
-                handleCommand(String(buf));
+                Serial.printf("[OTA] UDP cmd from %s (%d bytes): %s\n",
+                              sender.toString().c_str(), n, buf);
+                handleCommand(String(buf), sender);
             }
         }
     }
@@ -89,16 +99,34 @@ private:
     ota_hook_fn_t _on_resume = nullptr;
     char _device_id[24] = {0};
     char _mac_str[20] = {0};
+    IPAddress _host_ip;
+    bool _host_discovered = false;
     unsigned long _last_hb_ms = 0;
     bool _started = false;
+
+    IPAddress subnetBroadcastIp() const {
+        uint32_t ip = static_cast<uint32_t>(WiFi.localIP());
+        uint32_t mask = static_cast<uint32_t>(WiFi.subnetMask());
+        if (mask == 0) {
+            return IPAddress(255, 255, 255, 255);
+        }
+        return IPAddress(ip | ~mask);
+    }
 
     void sendJson(const String &payload) {
         if (WiFi.status() != WL_CONNECTED) {
             return;
         }
-        _fb_udp.beginPacket(HOST_UDP_IP, FLEET_FEEDBACK_PORT);
+        IPAddress bcast = subnetBroadcastIp();
+        _fb_udp.beginPacket(bcast, FLEET_FEEDBACK_PORT);
         _fb_udp.write(reinterpret_cast<const uint8_t *>(payload.c_str()), payload.length());
         _fb_udp.endPacket();
+
+        if (_host_discovered && _host_ip != bcast) {
+            _fb_udp.beginPacket(_host_ip, FLEET_FEEDBACK_PORT);
+            _fb_udp.write(reinterpret_cast<const uint8_t *>(payload.c_str()), payload.length());
+            _fb_udp.endPacket();
+        }
     }
 
     void sendHeartbeat() {
@@ -156,8 +184,21 @@ private:
         return target.equalsIgnoreCase(_device_id) || target.equalsIgnoreCase(_mac_str);
     }
 
-    void handleCommand(const String &json) {
+    void handleCommand(const String &json, IPAddress sender) {
         String cmd = extractField(json, "cmd");
+        if (cmd == "discover") {
+            if (sender != IPAddress(0, 0, 0, 0)) {
+                bool changed = (!_host_discovered || _host_ip != sender);
+                _host_ip = sender;
+                _host_discovered = true;
+                if (changed) {
+                    Serial.printf("[OTA] Host discovered: %s\n", _host_ip.toString().c_str());
+                }
+            }
+            sendHeartbeat();
+            return;
+        }
+
         if (cmd != "ota") {
             return;
         }
@@ -166,6 +207,11 @@ private:
         if (!matchesTarget(target)) {
             Serial.printf("[OTA] Ignored cmd for target=%s (this=%s)\n", target.c_str(), _device_id);
             return;
+        }
+
+        if (sender != IPAddress(0, 0, 0, 0)) {
+            _host_ip = sender;
+            _host_discovered = true;
         }
 
         String token = extractField(json, "token");

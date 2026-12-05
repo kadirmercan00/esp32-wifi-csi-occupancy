@@ -205,6 +205,13 @@ def get_local_ip() -> str:
         return "127.0.0.1"
 
 
+def get_broadcast_ip(local_ip: str) -> str:
+    parts = local_ip.split(".")
+    if len(parts) == 4 and local_ip != "127.0.0.1":
+        return f"{parts[0]}.{parts[1]}.{parts[2]}.255"
+    return "255.255.255.255"
+
+
 def read_fw_version(sketch_dir: Path) -> str:
     ino = sketch_dir / f"{sketch_dir.name}.ino"
     if not ino.exists():
@@ -615,12 +622,19 @@ class FleetOtaTab(QWidget):
         self._fb_sock.setblocking(False)
 
         self._cmd_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self._cmd_sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        self.broadcast_ip = get_broadcast_ip(self.local_ip)
 
         self._build_ui()
 
         self._poll_timer = QTimer(self)
         self._poll_timer.timeout.connect(self._poll_fleet)
         self._poll_timer.start(250)
+
+        self._disc_timer = QTimer(self)
+        self._disc_timer.timeout.connect(self._send_discover)
+        self._disc_timer.start(4000)
+        self._send_discover()
 
     def _build_ui(self) -> None:
         layout = QVBoxLayout(self)
@@ -689,6 +703,15 @@ class FleetOtaTab(QWidget):
         layout.addWidget(self.log_box, stretch=2)
 
         self._log("INFO", "Fleet OTA Manager ready. Waiting for ESP32 heartbeats on UDP:5556...")
+
+    def _send_discover(self) -> None:
+        payload = b'{"cmd":"discover"}'
+        targets = {self.broadcast_ip, "255.255.255.255"}
+        for ip in targets:
+            try:
+                self._cmd_sock.sendto(payload, (ip, FLEET_CMD_PORT))
+            except OSError:
+                pass
 
     def _log(self, level: str, msg: str) -> None:
         ts = datetime.now().strftime("%H:%M:%S")
@@ -859,12 +882,12 @@ class FleetOtaTab(QWidget):
             self._target_ids = [sel]
         elif target_mode == "ALL_RX":
             self._target_ids = [k for k, v in self.devices.items() if v["role"] == "RX"]
+            if not self._target_ids:
+                self._target_ids = ["ALL_RX"]
         else:
             self._target_ids = [k for k, v in self.devices.items() if v["role"] == "TX"]
-
-        if not self._target_ids:
-            QMessageBox.warning(self, "No Devices", f"No discovered devices match '{target_mode}'.")
-            return
+            if not self._target_ids:
+                self._target_ids = ["ALL_TX"]
 
         self.btn_ota.setEnabled(False)
         self._worker = CompileWorker(role, sketch_dir)
@@ -884,6 +907,25 @@ class FleetOtaTab(QWidget):
         self._log("OK", f"Compiled {role} v{fw_ver} -> serving at {url}")
 
         for dev_id in self._target_ids:
+            if dev_id in ("ALL_RX", "ALL_TX"):
+                payload = json.dumps({
+                    "cmd": "ota",
+                    "target": dev_id,
+                    "token": token,
+                    "url": url,
+                    "version": fw_ver,
+                }, separators=(",", ":")).encode("utf-8")
+                for ip in {self.broadcast_ip, "255.255.255.255"}:
+                    try:
+                        self._cmd_sock.sendto(payload, (ip, FLEET_CMD_PORT))
+                    except OSError:
+                        pass
+                self._log(
+                    "OTA",
+                    f"Broadcast OTA -> {dev_id} ({self.broadcast_ip}:{FLEET_CMD_PORT}) | {role}_node -> v{fw_ver}",
+                )
+                continue
+
             dev = self.devices.get(dev_id)
             if not dev:
                 continue
@@ -908,6 +950,7 @@ class FleetOtaTab(QWidget):
 
     def shutdown(self) -> None:
         self._poll_timer.stop()
+        self._disc_timer.stop()
         self.http_server.stop()
         self._fb_sock.close()
         self._cmd_sock.close()

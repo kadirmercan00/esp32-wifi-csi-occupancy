@@ -21,7 +21,7 @@
 
 #include "csi_ota_agent.h"
 
-#define FW_VERSION          "1.2.0"
+#define FW_VERSION          "1.3.0"
 #define DEFAULT_CSI_CHANNEL 11
 #define CSI_TX_RATE_HZ      50
 #define CSI_TX_PERIOD_MS    (1000 / CSI_TX_RATE_HZ)
