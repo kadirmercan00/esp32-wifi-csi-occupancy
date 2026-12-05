@@ -25,6 +25,7 @@ if str(HOST_DIR) not in sys.path:
 
 from dsp.csi_dsp import extract_valid_lltf, normalize_agc
 from dsp.features import extract_window_features
+from dsp.two_stage import TwoStageCsiClassifier
 
 
 @dataclass
@@ -142,7 +143,7 @@ def build_window_dataset(
     return np.vstack(X_rows), np.asarray(y_rows), feat_names
 
 
-def make_models() -> Dict[str, Pipeline]:
+def make_models(feat_names: List[str]) -> Dict[str, object]:
     return {
         "RandomForest": Pipeline([
             ("clf", RandomForestClassifier(n_estimators=200, max_depth=12, random_state=42)),
@@ -154,6 +155,7 @@ def make_models() -> Dict[str, Pipeline]:
             ("scaler", StandardScaler()),
             ("clf", SVC(kernel="rbf", C=3.0, probability=True, random_state=42)),
         ]),
+        "TwoStage_PI": TwoStageCsiClassifier(feat_names),
     }
 
 
@@ -186,13 +188,13 @@ def evaluate_cross_session(
     X_te_b, y_te_b, _ = build_window_dataset(fold_b_test, base_b, window_size, step_size, use_rssi)
 
     results: Dict[str, dict] = {}
-    for model_name in make_models():
-        m_a = make_models()[model_name]
+    for model_name in make_models(feat_names):
+        m_a = make_models(feat_names)[model_name]
         m_a.fit(X_tr_a, y_tr_a)
         pred_a = m_a.predict(X_te_a)
         acc_a = accuracy_score(y_te_a, pred_a)
 
-        m_b = make_models()[model_name]
+        m_b = make_models(feat_names)[model_name]
         m_b.fit(X_tr_b, y_tr_b)
         pred_b = m_b.predict(X_te_b)
         acc_b = accuracy_score(y_te_b, pred_b)
@@ -335,7 +337,7 @@ def main() -> None:
     all_sessions = [s for slist in sessions_by_label.values() for s in slist]
     full_base = compute_baseline_vec(all_sessions)
     X_all, y_all, feat_names = build_window_dataset(all_sessions, full_base, args.window, args.step, best_use_rssi)
-    final_model = make_models()[best_name]
+    final_model = make_models(feat_names)[best_name]
     final_model.fit(X_all, y_all)
 
     out_model = (HOST_DIR / args.out_model).resolve()
