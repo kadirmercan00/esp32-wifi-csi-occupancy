@@ -1,5 +1,6 @@
 """ESP32 Wi-Fi CSI Studio — Unified PyQt5 App (Live CSI Heatmap + Fleet OTA Manager)."""
 
+import collections
 import csv
 import functools
 import http.server
@@ -15,7 +16,12 @@ import time
 from collections import deque
 from datetime import datetime
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Dict, List, Optional
+
+try:
+    import joblib
+except ImportError:
+    joblib = None
 
 import matplotlib
 matplotlib.use("Qt5Agg")
@@ -54,6 +60,7 @@ if str(HOST_DIR) not in sys.path:
 
 from csi_receiver import open_serial_clean, parse_csi_line
 from dsp.csi_dsp import PresenceDetector
+from dsp.features import extract_valid_lltf, extract_window_features, normalize_agc
 
 CSI_UDP_PORT = 5555
 FLEET_FEEDBACK_PORT = 5556
@@ -64,6 +71,7 @@ DEFAULT_FQBN = "esp32:esp32:esp32"
 TX_SKETCH_DIR = REPO_ROOT / "firmware" / "arduino" / "tx_node"
 RX_SKETCH_DIR = REPO_ROOT / "firmware" / "arduino" / "rx_node"
 OTA_BUILD_DIR = REPO_ROOT / "firmware" / "arduino" / "_ota_build"
+DEFAULT_MODEL_PATH = REPO_ROOT / "models" / "csi_classifier.joblib"
 
 DARK_STYLESHEET = """
 QMainWindow, QWidget {
@@ -167,8 +175,8 @@ QGroupBox {
     background-color: #0f172a;
     border: 1px solid #1e293b;
     border-radius: 8px;
-    margin-top: 14px;
-    padding: 14px 10px 10px 10px;
+    margin-top: 10px;
+    padding: 10px 9px 8px 9px;
     font-weight: 700;
     color: #64748b;
 }
@@ -351,10 +359,25 @@ class LiveCsiTab(QWidget):
         # CSV recording state
         self._rec_file = None
         self._rec_writer = None
+        self._rec_path: Optional[Path] = None
         self._rec_label = "0_empty"
         self._rec_frames = 0
 
+        # Auto-TX-MAC filter & live AI classifier state
+        self._locked_tx_mac: Optional[str] = None
+        self._mac_counts: collections.Counter = collections.Counter()
+        self._ai_model = None
+        self._ai_labels: List[str] = []
+        self._ai_baseline: Optional[np.ndarray] = None
+        self._ai_window: int = 40
+        self._ai_use_rssi: bool = True
+        self._ai_csi_buf: deque = deque(maxlen=self._ai_window)
+        self._ai_rssi_buf: deque = deque(maxlen=self._ai_window)
+        self._ai_ema_proba: Optional[np.ndarray] = None
+        self._ai_step_cnt: int = 0
+
         self._build_ui()
+        self._load_ai_model()
 
         self._timer = QTimer(self)
         self._timer.timeout.connect(self._poll_csi)
@@ -371,38 +394,68 @@ class LiveCsiTab(QWidget):
         root.addLayout(plot_col, stretch=1)
 
         sidebar = QWidget()
-        sidebar.setFixedWidth(270)
+        sidebar.setFixedWidth(275)
         side = QVBoxLayout(sidebar)
         side.setContentsMargins(0, 0, 0, 0)
-        side.setSpacing(10)
+        side.setSpacing(6)
         root.addWidget(sidebar)
 
         # --- Sidebar card 1: detection status ---
         box_status = QGroupBox("DETECTION STATUS")
         lay_status = QVBoxLayout(box_status)
-        self.lbl_status = QLabel("WAITING FOR\nCSI PACKETS\nUDP:5555")
+        lay_status.setContentsMargins(6, 6, 6, 6)
+        self.lbl_status = QLabel("WAITING FOR\nCSI PACKETS (UDP:5555)")
         self.lbl_status.setAlignment(Qt.AlignCenter)
         self.lbl_status.setWordWrap(True)
-        self.lbl_status.setMinimumHeight(96)
-        self.lbl_status.setFont(QFont("Segoe UI", 12, QFont.Bold))
+        self.lbl_status.setMinimumHeight(58)
+        self.lbl_status.setFont(QFont("Segoe UI", 11, QFont.Bold))
         self.lbl_status.setStyleSheet(
-            "background-color: #334155; color: #f8fafc; padding: 8px; border-radius: 8px;"
+            "background-color: #334155; color: #f8fafc; padding: 6px; border-radius: 7px;"
         )
         lay_status.addWidget(self.lbl_status)
         side.addWidget(box_status)
 
-        # --- Sidebar card 2: live link metrics ---
+        # --- Sidebar card 2: live AI classifier ---
+        box_ai = QGroupBox("AI CLASSIFIER")
+        lay_ai = QVBoxLayout(box_ai)
+        lay_ai.setContentsMargins(6, 6, 6, 6)
+        lay_ai.setSpacing(5)
+        self.lbl_ai = QLabel("AI: WAITING WINDOW")
+        self.lbl_ai.setAlignment(Qt.AlignCenter)
+        self.lbl_ai.setWordWrap(True)
+        self.lbl_ai.setMinimumHeight(58)
+        self.lbl_ai.setFont(QFont("Segoe UI", 11, QFont.Bold))
+        self.lbl_ai.setStyleSheet(
+            "background-color: #1e293b; color: #94a3b8; padding: 6px; border-radius: 7px;"
+        )
+        lay_ai.addWidget(self.lbl_ai)
+
+        self.lbl_ai_probs = QLabel("Model loading...")
+        self.lbl_ai_probs.setWordWrap(True)
+        self.lbl_ai_probs.setFont(QFont("Consolas", 8))
+        self.lbl_ai_probs.setStyleSheet("color: #94a3b8;")
+        lay_ai.addWidget(self.lbl_ai_probs)
+
+        self.btn_reload_model = QPushButton("Reload AI Model")
+        self.btn_reload_model.clicked.connect(self._load_ai_model)
+        lay_ai.addWidget(self.btn_reload_model)
+        side.addWidget(box_ai)
+
+        # --- Sidebar card 3: live link metrics ---
         box_stats = QGroupBox("LINK METRICS")
         lay_stats = QVBoxLayout(box_stats)
-        self.lbl_stats = QLabel("0.0 Hz\nRSSI -- dBm")
-        self.lbl_stats.setFont(QFont("Consolas", 11, QFont.Bold))
+        lay_stats.setContentsMargins(8, 6, 8, 6)
+        self.lbl_stats = QLabel("0.0 Hz | RSSI -- dBm\nTX auto-locking...")
+        self.lbl_stats.setFont(QFont("Consolas", 10, QFont.Bold))
         self.lbl_stats.setStyleSheet("color: #38bdf8;")
         lay_stats.addWidget(self.lbl_stats)
         side.addWidget(box_stats)
 
-        # --- Sidebar card 3: controls ---
+        # --- Sidebar card 4: controls ---
         box_ctrl = QGroupBox("CONTROLS")
         lay_ctrl = QVBoxLayout(box_ctrl)
+        lay_ctrl.setContentsMargins(6, 6, 6, 6)
+        lay_ctrl.setSpacing(5)
         self.btn_toggle = QPushButton("Stop UDP:5555")
         self.btn_toggle.clicked.connect(self._toggle_udp)
         lay_ctrl.addWidget(self.btn_toggle)
@@ -413,16 +466,23 @@ class LiveCsiTab(QWidget):
         lay_ctrl.addWidget(self.btn_calib)
         side.addWidget(box_ctrl)
 
-        # --- Sidebar card 4: dataset recorder ---
+        # --- Sidebar card 5: dataset recorder ---
         box_rec = QGroupBox("DATASET RECORDER")
         lay_rec = QVBoxLayout(box_rec)
-        lay_rec.addWidget(QLabel("Label"))
+        lay_rec.setContentsMargins(6, 6, 6, 6)
+        lay_rec.setSpacing(5)
         self.cmb_label = QComboBox()
         self.cmb_label.addItems(["0_empty", "1_sitting", "1_walking", "2_people", "3_people"])
         lay_rec.addWidget(self.cmb_label)
         self.btn_record = QPushButton("Start CSV Record")
         self.btn_record.clicked.connect(self._toggle_record)
         lay_rec.addWidget(self.btn_record)
+
+        self.lbl_rec_info = QLabel("")
+        self.lbl_rec_info.setWordWrap(True)
+        self.lbl_rec_info.setFont(QFont("Consolas", 8))
+        self.lbl_rec_info.setStyleSheet("color: #4ade80;")
+        lay_rec.addWidget(self.lbl_rec_info)
         side.addWidget(box_rec)
 
         side.addStretch(1)
@@ -503,6 +563,97 @@ class LiveCsiTab(QWidget):
         self.detector.reset_calibration()
         self._last_state = "CALIBRATING"
 
+    def set_tx_mac(self, mac: str) -> None:
+        clean_mac = mac.strip().upper()
+        if clean_mac and clean_mac != "?" and self._locked_tx_mac != clean_mac:
+            self._locked_tx_mac = clean_mac
+
+    def _load_ai_model(self) -> None:
+        if joblib is None:
+            self._ai_model = None
+            self.lbl_ai.setText("AI: joblib missing")
+            self.lbl_ai_probs.setText("Install joblib & scikit-learn")
+            return
+
+        if not DEFAULT_MODEL_PATH.exists():
+            self._ai_model = None
+            self.lbl_ai.setText("AI: NO MODEL")
+            self.lbl_ai_probs.setText("Run train_counter.py first")
+            return
+
+        try:
+            bundle = joblib.load(DEFAULT_MODEL_PATH)
+            self._ai_model = bundle["model"]
+            self._ai_labels = list(bundle.get("labels", []))
+            self._ai_baseline = np.asarray(bundle["baseline_vec"], dtype=np.float32)
+            self._ai_window = int(bundle.get("window_size", 40))
+            self._ai_use_rssi = bool(bundle.get("use_rssi", True))
+            self._ai_csi_buf = deque(maxlen=self._ai_window)
+            self._ai_rssi_buf = deque(maxlen=self._ai_window)
+            self._ai_ema_proba = None
+
+            model_mac = bundle.get("tx_mac")
+            if model_mac and self._locked_tx_mac is None:
+                self._locked_tx_mac = str(model_mac).upper()
+
+            acc = float(bundle.get("cross_session_accuracy", 0.0)) * 100.0
+            mname = bundle.get("model_name", "ML")
+            self.lbl_ai.setText("AI READY\nWaiting window...")
+            self.lbl_ai.setStyleSheet(
+                "background-color: #1e293b; color: #38bdf8; padding: 6px; border-radius: 7px;"
+            )
+            self.lbl_ai_probs.setText(f"{mname} ({acc:.1f}% cv acc)")
+        except Exception as exc:
+            self._ai_model = None
+            self.lbl_ai.setText("AI LOAD ERROR")
+            self.lbl_ai.setStyleSheet(
+                "background-color: #7f1d1d; color: #fecaca; padding: 6px; border-radius: 7px;"
+            )
+            self.lbl_ai_probs.setText(str(exc)[:80])
+
+    @staticmethod
+    def _format_ai_label(label: str, conf_pct: float) -> tuple:
+        mapping = {
+            "0_empty": (f"EMPTY ROOM\n{conf_pct:.0f}%", "#16a34a"),
+            "1_sitting": (f"1 PERSON — SITTING\n{conf_pct:.0f}%", "#ea580c"),
+            "1_walking": (f"1 PERSON — WALKING\n{conf_pct:.0f}%", "#dc2626"),
+            "2_people": (f"2 PEOPLE\n{conf_pct:.0f}%", "#7c3aed"),
+            "3_people": (f"3 PEOPLE\n{conf_pct:.0f}%", "#7c3aed"),
+        }
+        return mapping.get(label, (f"{label.upper()}\n{conf_pct:.0f}%", "#2563eb"))
+
+    def _run_ai_inference(self) -> Optional[str]:
+        if self._ai_model is None or len(self._ai_csi_buf) < self._ai_window:
+            return None
+
+        base = self.detector.baseline_vec if self.detector.is_calibrated else self._ai_baseline
+        if base is None:
+            return None
+
+        rssi_win = np.array(self._ai_rssi_buf, dtype=np.float32) if self._ai_use_rssi else None
+        feat_vec, _ = extract_window_features(np.array(self._ai_csi_buf, dtype=np.float32), base, rssi_win)
+        proba = np.asarray(self._ai_model.predict_proba(feat_vec.reshape(1, -1))[0], dtype=np.float32)
+
+        if self._ai_ema_proba is None or self._ai_ema_proba.shape != proba.shape:
+            self._ai_ema_proba = proba
+        else:
+            self._ai_ema_proba = 0.45 * proba + 0.55 * self._ai_ema_proba
+
+        classes = list(getattr(self._ai_model, "classes_", self._ai_labels))
+        best_idx = int(np.argmax(self._ai_ema_proba))
+        best_label = str(classes[best_idx])
+        best_conf = float(self._ai_ema_proba[best_idx]) * 100.0
+
+        text, bg = self._format_ai_label(best_label, best_conf)
+        self.lbl_ai.setText(text)
+        self.lbl_ai.setStyleSheet(
+            f"background-color: {bg}; color: white; padding: 6px; border-radius: 7px;"
+        )
+
+        prob_parts = [f"{c} {p*100:.0f}%" for c, p in zip(classes, self._ai_ema_proba)]
+        self.lbl_ai_probs.setText(" | ".join(prob_parts))
+        return best_label
+
     def _toggle_record(self) -> None:
         if self._rec_file is not None:
             self._stop_record()
@@ -511,11 +662,13 @@ class LiveCsiTab(QWidget):
         out_dir = REPO_ROOT / "datasets" / "raw"
         out_dir.mkdir(parents=True, exist_ok=True)
         ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-        out_path = out_dir / f"{self._rec_label}_{ts}.csv"
-        self._rec_file = out_path.open("w", newline="", encoding="utf-8")
+        self._rec_path = out_dir / f"{self._rec_label}_{ts}.csv"
+        self._rec_file = self._rec_path.open("w", newline="", encoding="utf-8")
         self._rec_writer = csv.writer(self._rec_file)
         self._rec_writer.writerow(["host_ts", "seq", "esp_ts_us", "mac", "rssi", "channel", "label", "amplitudes"])
         self._rec_frames = 0
+        self.lbl_rec_info.setText(f"Recording -> {self._rec_path.name}")
+        self.lbl_rec_info.setStyleSheet("color: #fbbf24;")
         self.btn_record.setText("Stop Record (0)")
         self.btn_record.setStyleSheet("background-color: #dc2626; color: white; font-weight: bold;")
 
@@ -524,6 +677,9 @@ class LiveCsiTab(QWidget):
             self._rec_file.close()
             self._rec_file = None
             self._rec_writer = None
+            if self._rec_path is not None:
+                self.lbl_rec_info.setText(f"Saved: {self._rec_path.name} ({self._rec_frames} frames)")
+                self.lbl_rec_info.setStyleSheet("color: #4ade80;")
             self.btn_record.setText("Start CSV Record")
             self.btn_record.setStyleSheet("")
 
@@ -545,6 +701,15 @@ class LiveCsiTab(QWidget):
                 continue
 
             seq, ts_us, mac, rssi, ch, amps = parsed
+            mac_up = mac.upper()
+            if self._locked_tx_mac is None:
+                self._mac_counts[mac_up] += 1
+                top_mac, top_cnt = self._mac_counts.most_common(1)[0]
+                if top_cnt >= 30:
+                    self._locked_tx_mac = top_mac
+            if self._locked_tx_mac is not None and mac_up != self._locked_tx_mac:
+                continue
+
             self._last_rssi = rssi
             self._pkt_count += 1
 
@@ -554,6 +719,13 @@ class LiveCsiTab(QWidget):
                     " ".join(f"{a:.2f}" for a in amps),
                 ])
                 self._rec_frames += 1
+
+            norm_lltf = normalize_agc(extract_valid_lltf(amps))
+            self._ai_csi_buf.append(norm_lltf)
+            self._ai_rssi_buf.append(float(rssi))
+            self._ai_step_cnt += 1
+            if self._ai_step_cnt % 10 == 0:
+                self._run_ai_inference()
 
             clean_vec, m_ratio, s_ratio, state = self.detector.process(amps)
             self.buffer.append(clean_vec)
@@ -565,7 +737,8 @@ class LiveCsiTab(QWidget):
         now = time.monotonic()
         if now - self._fps_t0 >= 1.0:
             hz = self._pkt_count / (now - self._fps_t0)
-            self.lbl_stats.setText(f"{hz:.1f} Hz\nRSSI {self._last_rssi} dBm")
+            tx_tag = f"TX ..{self._locked_tx_mac[-5:]}" if self._locked_tx_mac else "TX auto-locking..."
+            self.lbl_stats.setText(f"{hz:.1f} Hz | RSSI {self._last_rssi} dBm\n{tx_tag}")
             self._pkt_count = 0
             self._fps_t0 = now
             if self._rec_file is not None:
@@ -602,6 +775,7 @@ class FleetOtaTab(QWidget):
     """Tab 2: Auto-discovered ESP32 Fleet Table + Local HTTP Pull OTA + Live Feedback."""
 
     http_log_signal = pyqtSignal(str)
+    tx_mac_discovered = pyqtSignal(str)
 
     def __init__(self) -> None:
         super().__init__()
@@ -770,6 +944,8 @@ class FleetOtaTab(QWidget):
                     "status": status,
                     "last_seen": now,
                 }
+                if self.devices[dev_id]["role"] == "TX":
+                    self.tx_mac_discovered.emit(self.devices[dev_id]["mac"])
                 changed = True
 
             elif msg_type == "ota_feedback":
@@ -1201,6 +1377,8 @@ class CsiStudioWindow(QMainWindow):
         self.tabs.addTab(self.ota_tab, "Fleet OTA")
         self.tabs.addTab(self.usb_tab, "USB Flasher")
         self.setCentralWidget(self.tabs)
+
+        self.ota_tab.tx_mac_discovered.connect(self.live_tab.set_tx_mac)
 
     def keyPressEvent(self, event):
         if event.key() == Qt.Key_C and self.tabs.currentWidget() is self.live_tab:
