@@ -14,9 +14,10 @@ __pycache__/
 .venv/
 venv/
 
-# Large local raw captures (keep curated datasets only)
+# Large local raw captures & trained model blobs
 datasets/raw/*.csv
 datasets/raw/*.bin
+models/*.joblib
 
 # Local Wi-Fi credentials & OTA temp builds (NEVER commit!)
 **/secrets.h
